@@ -1,0 +1,239 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Captured forwards release Python guards and retain live kernel resources."""
+
+from contextlib import contextmanager, nullcontext
+import gc
+import os
+from types import SimpleNamespace
+import weakref
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.linear import UnquantizedProjection
+from ignition.preparation.aot import BindingMismatch, BoundForward, DeferredCompiledForward, ForwardCache, aot_forward
+from ignition.preparation.capture import capture_forwards
+from ignition.preparation.execution import GraphSignature
+from ignition.preparation.tuning import RecordedPreparationSession
+
+
+pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                              reason="requires an explicitly assigned CUDA device")
+
+
+class Forward:
+    def __init__(self, source, output, operation=None):
+        self.source, self.output, self.operation = source, output, operation
+        self.offset = True
+
+    def __call__(self):
+        value = self.source.square() if self.operation is None else self.operation(self.source)
+        self.output.copy_(value + (1 if self.offset else 0))
+
+
+@pytest.mark.parametrize("compile_decoder", [False, True])
+@pytest.mark.parametrize("autotune_effort", ["off", "default"])
+@torch.no_grad()
+def test_forward_warmup_captures_unprimed_plans_and_cached_restart(tmp_path, compile_decoder, autotune_effort):
+    device = torch.device("cuda:0")
+    source = (torch.randn((4, 128), device=device) * .1).bfloat16()
+    weight = (torch.randn((128, 128), device=device) * .1).bfloat16()
+    projection_output = torch.empty_like(source)
+    output = torch.empty_like(source)
+    signature = GraphSignature(kind="decode", batch_capacity=4, token_capacity=1)
+    for restart in (False, True):
+        projection_output.fill_(float("nan"))
+        with RecordedPreparationSession(device=device, checkpoint="unprimed-capture",
+                workload_schema="projection", numerical_policy="bf16", compile_workers=1,
+                autotune_effort=autotune_effort) as session:
+            session.cache_dir = tmp_path / "kernels"
+            assert session.prime is False
+            operation = UnquantizedProjection(source, weight, projection_output,
+                session=session, name="projection")
+            session.tune(show_progress=False)
+            assert projection_output.isnan().all()
+            forward = Forward(source, output, operation)
+            graphs, compiled = capture_forwards({"decode": forward}, {"decode": signature},
+                session=session, device=device, stream=torch.cuda.Stream(device=device),
+                pool=torch.cuda.graph_pool_handle(), compile_decoder=compile_decoder,
+                cache_root=tmp_path / "forwards")
+            try:
+                if compile_decoder:
+                    assert compiled["decode"].cache_hit is restart
+                session.freeze()
+                for value in (.125, -.25):
+                    source.fill_(value)
+                    before = torch.cuda.memory_stats(device)
+                    graphs["decode"].replay()
+                    torch.cuda.synchronize(device)
+                    after = torch.cuda.memory_stats(device)
+                    for key in ("allocation.all.allocated", "allocation.all.freed",
+                                "segment.all.allocated", "segment.all.freed"):
+                        assert before[key] == after[key]
+                    expected = (source.float() @ weight.float().T).bfloat16() + 1
+                    torch.testing.assert_close(output, expected, atol=.01, rtol=.01)
+            finally:
+                graphs["decode"].reset()
+                compiled.clear()
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+@torch.no_grad()
+def test_capture_releases_guards_and_serialized_artifact_and_preserves_replay(tmp_path, opaque):
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner, StaticTritonCompileResult
+    from ignition.preparation.inductor_tuning import _kernel_globals
+
+    device = torch.device("cuda:0")
+    source = (torch.randn((4, 128), device=device) * .1).bfloat16()
+    output = torch.empty_like(source)
+    scope = (RecordedPreparationSession(device=device, checkpoint="capture-ownership",
+        workload_schema="projection", numerical_policy="bf16", compile_workers=1) if opaque else nullcontext())
+    with scope as session:
+        weight = (torch.randn((128, 128), device=device) * .1).bfloat16() if opaque else None
+        operation = None
+        if opaque:
+            operation = UnquantizedProjection(source, weight, torch.empty_like(source),
+                session=session, name="projection")
+            session.tune(show_progress=False)
+        forward = Forward(source, output, operation)
+        artifact = aot_forward(forward)
+        artifact(forward)
+        path = tmp_path / "compiled.bin"
+        artifact.save_compiled_function(str(path))
+        del artifact
+        with path.open("rb") as file:
+            artifact = torch.compiler.load_compiled_function(file)
+        bound = BoundForward(artifact, forward, True)
+        bound()
+        compiled = bound.backend.artifact.inner_fn.compiled_fn
+        execution = compiled.__wrapped__.compiled_fn
+        graph_state = bound.backend.artifact._flare_graph
+        current_callable = graph_state.current_callable
+        module = _kernel_globals(graph_state)
+        tuners = {name: value for name, value in module.items() if isinstance(value, CachingAutotuner)}
+        expected_kernels = tuple(
+            result.kernel if isinstance(result, StaticTritonCompileResult) else result
+            for tuner in tuners.values()
+            for result in tuner.compile_results
+        )
+        assert expected_kernels
+        bundle_ref = weakref.ref(graph_state._triton_bundle)
+        assert graph_state.source_code
+        reference = weakref.ref(artifact)
+        del artifact
+        assert bound.prepare_capture() > 0
+        assert bound.prepare_capture() == 0
+        gc.collect()
+        assert reference() is None
+        assert bound.artifact.backend._serialized_artifact is None
+        assert bound.backend.artifact.inner_fn.compiled_fn is compiled
+        assert compiled.__wrapped__.compiled_fn is execution
+        assert graph_state.current_callable is current_callable
+        assert graph_state.source_code == "" and graph_state._triton_bundle is None
+        assert bundle_ref() is None
+        assert _kernel_globals(graph_state) is module
+        assert all(module[name] is tuner for name, tuner in tuners.items())
+        forward.offset = False
+        with pytest.raises(BindingMismatch, match="compiled guards"):
+            bound()
+        forward.offset = True
+        forward.source = source[:, :64]
+        with pytest.raises(BindingMismatch, match="compiled guards"):
+            bound()
+        forward.source = source
+        guards_ref = weakref.ref(bound.artifact.guards)
+        manager_ref = weakref.ref(bound.artifact.guards._check_function_manager)
+        backend = bound.backend
+        graph = torch.cuda.CUDAGraph()
+        try:
+            bound()
+            with (session.capture() if opaque else nullcontext()), torch.cuda.graph(graph):
+                bound()
+            bound.retire_after_capture()
+            gc.collect()
+            assert guards_ref() is manager_ref() is None
+            assert bound.backend is backend
+            assert backend._bound is None
+            assert backend.inputs == () and backend.signature == () and backend.invocations == ()
+            assert backend._serialized_artifact is None
+            assert backend.artifact is None
+            assert graph_state.current_callable is None
+            assert all(any(item is kernel for item in backend._retained_kernels) for kernel in expected_kernels)
+            assert all(getattr(kernel, "cubin_raw", None) is None for kernel in backend._retained_kernels)
+            del backend, compiled, execution, graph_state, current_callable, module, tuners, expected_kernels
+            gc.collect()
+            with pytest.raises(RuntimeError, match="no longer supports Python execution"):
+                bound()
+            with pytest.raises(RuntimeError, match="no longer supports Python execution"):
+                bound.prepare_capture()
+            for value in (.125, -.25, .5):
+                source.fill_(value)
+                before = torch.cuda.memory_stats(device)
+                graph.replay()
+                torch.cuda.synchronize()
+                after = torch.cuda.memory_stats(device)
+                for key in ("allocation.all.allocated", "allocation.all.freed",
+                            "segment.all.allocated", "segment.all.freed"):
+                    assert before[key] == after[key]
+                expected = ((source.float() @ weight.float().T).bfloat16() if opaque else source.square()) + 1
+                torch.testing.assert_close(output, expected, atol=.01 if opaque else 0, rtol=.01 if opaque else 0)
+        finally:
+            graph.reset()
+
+
+@pytest.mark.parametrize("failure", ["capture", "instantiate"])
+@torch.no_grad()
+def test_capture_failure_preserves_guarded_python_execution(tmp_path, monkeypatch, failure):
+    from ignition.preparation import capture
+
+    device = torch.device("cuda:0")
+    forward = Forward(torch.randn(128, device=device), torch.empty(128, device=device))
+    bound_forwards, graphs = [], []
+    materialize = DeferredCompiledForward.materialize_for_capture
+    graph_type = torch.cuda.CUDAGraph
+
+    def record_materialized(self):
+        bound = materialize(self)
+        bound_forwards.append(bound)
+        return bound
+
+    @contextmanager
+    def scope():
+        yield
+        if failure == "capture":
+            raise RuntimeError("capture scope failed")
+
+    class Graph(graph_type):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.fail_instantiation = failure == "instantiate" and kwargs.get("keep_graph", False)
+            graphs.append(self)
+
+        def instantiate(self):
+            if self.fail_instantiation:
+                raise RuntimeError("graph instantiation failed")
+            return super().instantiate()
+
+    monkeypatch.setattr(DeferredCompiledForward, "materialize_for_capture", record_materialized)
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", Graph)
+    session = SimpleNamespace(capture=scope, namespace=SimpleNamespace(to_dict=lambda: {}),
+                              requested_compile_workers=1)
+    try:
+        with pytest.raises(RuntimeError, match="capture scope failed|graph instantiation failed"):
+            capture_forwards({"decode": forward}, {"decode": GraphSignature("decode", 1, 1)},
+                session=session, device=device, stream=torch.cuda.Stream(device=device),
+                pool=torch.cuda.graph_pool_handle(), cache_root=tmp_path, retain_graphs=True)
+        assert len(bound_forwards) == 1
+        assert isinstance(bound_forwards[0], BoundForward)
+        gc.collect()
+        forward.source.fill_(.5)
+        bound_forwards[0]()
+        torch.testing.assert_close(forward.output, forward.source.square() + 1, rtol=0, atol=0)
+        forward.offset = False
+        with pytest.raises(BindingMismatch):
+            bound_forwards[0]()
+    finally:
+        for captured in graphs:
+            captured.reset()
