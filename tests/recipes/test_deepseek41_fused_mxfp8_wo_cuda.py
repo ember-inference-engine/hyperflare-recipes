@@ -124,17 +124,18 @@ def _qualified_model_config() -> ds_config.ModelConfig:
 
 
 @pytest.mark.parametrize(
-    ("heads", "groups", "m_rows", "dual", "ratio", "compute_mode"),
+    ("heads", "groups", "m_rows", "dual", "ratio", "compute_mode", "window_page_size"),
     [
-        (16, 2, 64, True, 2, "bf16"),
-        (24, 3, 129, True, 1, "bf16"),
-        (64, 8, 128, False, 0, "bf16"),
-        (64, 8, 128, True, 2, "auto"),
+        (16, 2, 64, True, 2, "bf16", 128),
+        (24, 3, 129, True, 1, "bf16", 128),
+        (64, 8, 128, False, 0, "bf16", 128),
+        (64, 8, 48, False, 0, "bf16", 134),
+        (64, 8, 128, True, 2, "auto", 128),
     ],
 )
 @torch.no_grad()
 def test_fused_mxfp8_wo_components_compile_replay_0ulp(
-    tmp_path, monkeypatch, heads, groups, m_rows, dual, ratio, compute_mode
+    tmp_path, monkeypatch, heads, groups, m_rows, dual, ratio, compute_mode, window_page_size
 ):
     device = torch.device("cuda:0")
     _require_fused_mxfp8_wo(device)
@@ -143,7 +144,6 @@ def test_fused_mxfp8_wo_components_compile_replay_0ulp(
     hpg = heads // groups
     group_width = hpg * 512
     rank, hidden = 1024, 5120
-    window_page_size = 128
     indexed_page_size = 128 // ratio if dual else None
 
     gen = torch.Generator(device=device).manual_seed(4100 + m_rows + heads)

@@ -3,6 +3,7 @@
 
 """CPU regression tests for shared declaration examples and split-pool allocation."""
 
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,38 @@ def test_published_owner_cannot_keep_a_view_of_released_declaration_storage():
         check_plan_owners(tracked, [(2, ({"output": view},))])
     del view
     assert all(ref.expired() for ref, _ in tracked.values())
+
+
+def test_published_owner_namespace_cannot_hide_a_declaration_view():
+    from hyperflare_recipes.recipes.deepseek41.plan_owner_audit import (
+        check_plan_owners, declaration_storages,
+    )
+
+    slab = torch.empty(128, dtype=torch.uint8)
+    examples = {"scratch.attention_logits_overlay.float32": slab}
+    tracked = declaration_storages(examples)
+    view = slab[32:].view(torch.bfloat16)
+    examples.clear()
+    del slab
+    cyclic = SimpleNamespace(binding=SimpleNamespace(views={"output": view}))
+    cyclic.binding.self = cyclic
+    with pytest.raises(RuntimeError, match=r"plan 3 .*binding.*attention_logits_overlay"):
+        check_plan_owners(tracked, [(3, (cyclic,))])
+    cyclic.binding.self = None
+    del cyclic, view
+    gc.collect()
+    check_plan_owners(tracked, [(4, (SimpleNamespace(),))])
+    assert all(ref.expired() for ref, _ in tracked.values())
+
+    root_slab = torch.empty(64, dtype=torch.uint8)
+    root_tracked = declaration_storages(SimpleNamespace(scratch={"slab": root_slab}))
+    root_view = root_slab[16:].view(torch.bfloat16)
+    del root_slab
+    check_plan_owners(root_tracked, [(5, (SimpleNamespace(binding={"other": object()}),))])
+    with pytest.raises(RuntimeError, match=r"plan 6 .*binding.*slab"):
+        check_plan_owners(root_tracked, [(6, (SimpleNamespace(binding={"output": root_view}),))])
+    del root_view
+    assert all(ref.expired() for ref, _ in root_tracked.values())
 
 
 @pytest.mark.parametrize("retainer", ["closure", "partial", "slot"])

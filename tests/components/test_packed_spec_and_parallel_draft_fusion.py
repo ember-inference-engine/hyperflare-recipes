@@ -214,7 +214,7 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
         device
     )
     req_gen = torch.randint(0, 4, (cap,), generator=gen, dtype=torch.int64).to(device)
-    req_status = torch.randint(0, 3, (cap,), generator=gen, dtype=torch.int32).to(
+    req_status = torch.randint(0, 4, (cap,), generator=gen, dtype=torch.int32).to(
         device
     )
     live_rows = torch.tensor([max(1, batch - 3)], dtype=torch.int32, device=device)
@@ -248,12 +248,36 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
         (slots_ref >= 0)
         & (slots_ref < cap)
         & (row_gens == req_gen[safe_ref])
-        & (req_status[safe_ref] == 2)
+        & ((req_status[safe_ref] == 2) | (req_status[safe_ref] == 3))
     )
     sub_ref = (torch.arange(batch, device=device) < live_rows) & ~fin_ref
     assert torch.equal(slots_tri, slots_ref)
     assert torch.equal(sub_tri, sub_ref)
     assert torch.equal(ql_tri, prefix_limits)
+
+    # 1b. _exclude_errored_submitted_kernel parity when a slot transitions to ERROR (3)
+    req_status_post = req_status.clone()
+    req_status_post[0] = 3
+    post_sub_tri = torch.empty_like(sub_tri)
+    ps._exclude_errored_submitted_kernel[(triton.cdiv(batch, block_b),)](
+        sub_tri,
+        row_slots,
+        row_gens,
+        req_gen,
+        req_status_post,
+        post_sub_tri,
+        B=batch,
+        CAPACITY=cap,
+        BLOCK_B=block_b,
+        num_warps=1,
+    )
+    errored_ref = (
+        (slots_ref >= 0)
+        & (slots_ref < cap)
+        & (row_gens == req_gen[safe_ref])
+        & (req_status_post[safe_ref] == 3)
+    )
+    assert torch.equal(post_sub_tri, sub_ref & ~errored_ref)
 
     # 2. _mask_and_publish_confidence_kernel parity (with NaN / out-of-range values)
     conf_in = torch.rand((batch, prop_d), generator=gen, dtype=torch.float32).to(device)
@@ -318,6 +342,18 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
     st_live = torch.zeros((1,), dtype=torch.int32, device=device)
     st_pbatch = torch.zeros((1,), dtype=torch.int32, device=device)
     st_conf = torch.zeros((cap, prop_d), dtype=torch.float32, device=device)
+    candidates = torch.randint(
+        0, 4096, (batch, prop_w), generator=gen, dtype=torch.int64
+    ).to(device)
+    drafts = torch.randint(
+        0, 4096, (batch, prop_d), generator=gen, dtype=torch.int64
+    ).to(device)
+    valid = torch.randint(
+        0, 2, (batch, prop_d), generator=gen, dtype=torch.bool
+    ).to(device)
+    st_candidates = torch.zeros((cap, prop_w + 2), dtype=torch.int64, device=device)
+    st_drafts = torch.zeros((cap, prop_d + 2), dtype=torch.int64, device=device)
+    st_valid = torch.zeros((cap, prop_d + 2), dtype=torch.bool, device=device)
     ps._publish_split_proposal_cohort_kernel[(triton.cdiv(batch, block_b),)](
         before,
         active,
@@ -338,13 +374,24 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
         st_pbatch,
         st_slots,
         st_conf,
+        candidates,
+        drafts,
+        valid,
+        st_candidates,
+        st_drafts,
+        st_valid,
         st_conf.stride(0),
+        st_candidates.stride(0),
+        st_drafts.stride(0),
+        st_valid.stride(0),
         B=batch,
         D=prop_d,
+        W=prop_w,
         BLOCK_B=block_b,
         HAS_ROTARY_DST=False,
         HAS_ROTARY_SRC=False,
         COPY_CONF=True,
+        COPY_DRAFTS=True,
         num_warps=1,
     )
     assert int(st_pbatch.item()) == batch
@@ -354,6 +401,72 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
     assert torch.equal(st_gens[:batch], row_gens)
     assert torch.equal(st_sub[:batch], sub_ref)
     assert torch.equal(st_sv[:batch], sv_ref)
+    assert torch.equal(st_candidates[:batch, :prop_w], candidates)
+    assert torch.equal(st_drafts[:batch, :prop_d], drafts)
+    assert torch.equal(st_valid[:batch, :prop_d], valid)
+    assert not st_candidates[:batch, prop_w:].any()
+    assert not st_drafts[:batch, prop_d:].any()
+    assert not st_valid[:batch, prop_d:].any()
+
+    # Grammar-active path: COPY_DRAFTS=False leaves draft storage to the separate
+    # host-mapped grammar kernel while still publishing candidates and valid in
+    # the cohort kernel.
+    st_candidates_grammar = torch.zeros(
+        (cap, prop_w + 2), dtype=torch.int64, device=device
+    )
+    st_drafts_grammar = torch.full(
+        (cap, prop_d + 2), -7, dtype=torch.int64, device=device
+    )
+    st_valid_grammar = torch.zeros(
+        (cap, prop_d + 2), dtype=torch.bool, device=device
+    )
+    st_conf_grammar = torch.full(
+        (cap, prop_d + 2), -3.5, dtype=torch.float32, device=device
+    )
+    ps._publish_split_proposal_cohort_kernel[(triton.cdiv(batch, block_b),)](
+        before,
+        active,
+        slots_ref,
+        row_gens,
+        sub_ref,
+        sv_ref,
+        live_rows,
+        slots_ref,
+        masked_ref,
+        st_before,
+        st_active,
+        st_slots,
+        st_gens,
+        st_sub,
+        st_sv,
+        st_live,
+        st_pbatch,
+        st_slots,
+        st_conf_grammar,
+        candidates,
+        drafts,
+        valid,
+        st_candidates_grammar,
+        st_drafts_grammar,
+        st_valid_grammar,
+        st_conf_grammar.stride(0),
+        st_candidates_grammar.stride(0),
+        st_drafts_grammar.stride(0),
+        st_valid_grammar.stride(0),
+        B=batch,
+        D=prop_d,
+        W=prop_w,
+        BLOCK_B=block_b,
+        HAS_ROTARY_DST=False,
+        HAS_ROTARY_SRC=False,
+        COPY_CONF=False,
+        COPY_DRAFTS=False,
+        num_warps=1,
+    )
+    assert torch.equal(st_candidates_grammar[:batch, :prop_w], candidates)
+    assert torch.equal(st_valid_grammar[:batch, :prop_d], valid)
+    assert bool((st_drafts_grammar == -7).all())
+    assert bool((st_conf_grammar == -3.5).all())
 
     red_block_b = max(16, triton.next_power_of_2(batch))
     v_slots = torch.empty((batch,), dtype=torch.int64, device=device)
@@ -434,27 +547,46 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
     # 5. _split_verify_sa_grant_kernel parity
     if sa_ext_d > 0:
         target_cap = batch * prop_w + 17
+        target_w = prop_w + sa_ext_d
         sa_drafts = torch.randint(
             -2, vocab_size + 4, (batch, sa_ext_d), generator=gen, dtype=torch.int32
         ).to(device)
         sa_lens = torch.randint(
             -1, sa_ext_d + 2, (batch,), generator=gen, dtype=torch.int32
         ).to(device)
+        src_candidates = torch.randint(
+            -2, vocab_size + 4, (batch, prop_w + 2), generator=gen, dtype=torch.int64
+        ).to(device)
+        src_drafts = torch.randint(
+            -2, vocab_size + 4, (batch, prop_w - 1 + 3), generator=gen, dtype=torch.int64
+        ).to(device)
+        src_valid = torch.randint(0, 2, (batch, prop_w - 1 + 1), generator=gen, dtype=torch.bool).to(device)
         ql_sa_tri = ql_in.clone()
-        safe_sa_tri = torch.empty((batch, sa_ext_d), dtype=torch.int64, device=device)
-        sa_ok_tri = torch.empty((batch, sa_ext_d), dtype=torch.bool, device=device)
+        out_candidates_tri = torch.empty((batch, target_w), dtype=torch.int64, device=device)
+        out_drafts_tri = torch.empty((batch, target_w - 1), dtype=torch.int64, device=device)
+        out_valid_tri = torch.empty((batch, target_w - 1), dtype=torch.bool, device=device)
         ps._split_verify_sa_grant_kernel[(1,)](
             admitted_in,
             prefix_limits,
             ql_sa_tri,
             sa_drafts,
             sa_lens,
-            safe_sa_tri,
-            sa_ok_tri,
+            src_candidates,
+            src_drafts,
+            src_valid,
+            out_candidates_tri,
+            out_drafts_tri,
+            out_valid_tri,
             B=batch,
             SA_EXT_D=sa_ext_d,
             SA_EXT_STRIDE=sa_ext_d,
             PROP_W=prop_w,
+            PROP_D=prop_w - 1,
+            TARGET_W=target_w,
+            TARGET_D=target_w - 1,
+            CAND_STRIDE=int(src_candidates.stride(0)),
+            DRAFT_STRIDE=int(src_drafts.stride(0)),
+            VALID_STRIDE=int(src_valid.stride(0)),
             TARGET_CAP=target_cap,
             VOCAB_SIZE=vocab_size,
             BLOCK_B=red_block_b,
@@ -474,6 +606,12 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
         cum = want.cumsum(0)
         grant = torch.minimum(want, (rem - (cum - want)).clamp(min=0)).to(ql_in.dtype)
         assert torch.equal(ql_sa_tri, ql_in + grant)
+        assert torch.equal(out_candidates_tri[:, :prop_w], src_candidates[:, :prop_w])
+        assert torch.equal(out_candidates_tri[:, prop_w:], safe_sa_ref)
+        assert torch.equal(out_drafts_tri[:, : prop_w - 1], src_drafts[:, : prop_w - 1])
+        assert torch.equal(out_drafts_tri[:, prop_w - 1 :], safe_sa_ref)
+        assert torch.equal(out_valid_tri[:, : prop_w - 1], src_valid[:, : prop_w - 1])
+        assert torch.equal(out_valid_tri[:, prop_w - 1 :], sa_ok_ref)
 
         # A target-trimmed verify graph reads the first SA_EXT_D columns from
         # the shared sa_extension_drafts buffer using its full row stride.
@@ -482,28 +620,40 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
         padded_drafts[:, :sa_ext_d].copy_(sa_drafts)
         padded_drafts[:, sa_ext_d:] = 1234567
         ql_pad = ql_in.clone()
-        safe_sa_pad = torch.empty((batch, sa_ext_d), dtype=torch.int64, device=device)
-        sa_ok_pad = torch.empty((batch, sa_ext_d), dtype=torch.bool, device=device)
+        out_candidates_pad = torch.empty((batch, target_w), dtype=torch.int64, device=device)
+        out_drafts_pad = torch.empty((batch, target_w - 1), dtype=torch.int64, device=device)
+        out_valid_pad = torch.empty((batch, target_w - 1), dtype=torch.bool, device=device)
         ps._split_verify_sa_grant_kernel[(1,)](
             admitted_in,
             prefix_limits,
             ql_pad,
             padded_drafts,
             sa_lens,
-            safe_sa_pad,
-            sa_ok_pad,
+            src_candidates,
+            src_drafts,
+            src_valid,
+            out_candidates_pad,
+            out_drafts_pad,
+            out_valid_pad,
             B=batch,
             SA_EXT_D=sa_ext_d,
             SA_EXT_STRIDE=padded_stride,
             PROP_W=prop_w,
+            PROP_D=prop_w - 1,
+            TARGET_W=target_w,
+            TARGET_D=target_w - 1,
+            CAND_STRIDE=int(src_candidates.stride(0)),
+            DRAFT_STRIDE=int(src_drafts.stride(0)),
+            VALID_STRIDE=int(src_valid.stride(0)),
             TARGET_CAP=target_cap,
             VOCAB_SIZE=vocab_size,
             BLOCK_B=red_block_b,
             num_warps=ps._reduction_num_warps(red_block_b),
         )
         assert torch.equal(ql_pad, ql_in + grant)
-        assert torch.equal(safe_sa_pad, safe_sa_ref)
-        assert torch.equal(sa_ok_pad, sa_ok_ref)
+        assert torch.equal(out_candidates_pad, out_candidates_tri)
+        assert torch.equal(out_drafts_pad, out_drafts_tri)
+        assert torch.equal(out_valid_pad, out_valid_tri)
 
         # Two-row target-trimmed case (P=7, logical=6, published=16): row 0 is
         # inactive, row 1 is active, and the shared SA buffer has stride 10. Row 1
@@ -520,31 +670,48 @@ def test_split_proposal_and_verify_triton_bit_exact_cuda(
         two_row_admitted = torch.tensor([False, True], dtype=torch.bool, device=device)
         two_row_prefix = torch.tensor([0, 16], dtype=torch.int32, device=device)
         two_row_ql = torch.tensor([0, two_row_prop_w], dtype=torch.int32, device=device)
-        two_row_safe = torch.empty((2, 1), dtype=torch.int64, device=device)
-        two_row_ok = torch.empty((2, 1), dtype=torch.bool, device=device)
+        two_row_candidates = torch.tensor([[11, 12, 13, 14, 15, 16], [21, 22, 23, 24, 25, 26]],
+                                          dtype=torch.int64, device=device)
+        two_row_src_drafts = torch.tensor([[11, 12, 13, 14, 15], [21, 22, 23, 24, 25]],
+                                          dtype=torch.int64, device=device)
+        two_row_src_valid = torch.ones((2, 5), dtype=torch.bool, device=device)
+        two_row_candidates_out = torch.empty((2, two_row_target), dtype=torch.int64, device=device)
+        two_row_drafts_out = torch.empty((2, two_row_target - 1), dtype=torch.int64, device=device)
+        two_row_valid_out = torch.empty((2, two_row_target - 1), dtype=torch.bool, device=device)
         ps._split_verify_sa_grant_kernel[(1,)](
             two_row_admitted,
             two_row_prefix,
             two_row_ql,
             two_row_drafts,
             two_row_lens,
-            two_row_safe,
-            two_row_ok,
+            two_row_candidates,
+            two_row_src_drafts,
+            two_row_src_valid,
+            two_row_candidates_out,
+            two_row_drafts_out,
+            two_row_valid_out,
             B=2,
             SA_EXT_D=1,
             SA_EXT_STRIDE=10,
             PROP_W=two_row_prop_w,
+            PROP_D=two_row_prop_w - 1,
+            TARGET_W=two_row_target,
+            TARGET_D=two_row_target - 1,
+            CAND_STRIDE=int(two_row_candidates.stride(0)),
+            DRAFT_STRIDE=int(two_row_src_drafts.stride(0)),
+            VALID_STRIDE=int(two_row_src_valid.stride(0)),
             TARGET_CAP=two_row_target,
             VOCAB_SIZE=vocab_size,
             BLOCK_B=red_block_b,
             num_warps=ps._reduction_num_warps(red_block_b),
         )
         assert two_row_ql.tolist() == [0, two_row_target]
-        assert two_row_safe[0, 0].item() == 3
-        assert two_row_safe[1, 0].item() == 9
-        assert two_row_ok.tolist() == [[True], [True]]
-        assert torch.equal(safe_sa_tri, safe_sa_ref)
-        assert torch.equal(sa_ok_tri, sa_ok_ref)
+        assert torch.equal(two_row_candidates_out[:, :two_row_prop_w], two_row_candidates)
+        assert two_row_candidates_out[:, two_row_prop_w].tolist() == [3, 9]
+        assert torch.equal(two_row_drafts_out[:, : two_row_prop_w - 1], two_row_src_drafts)
+        assert two_row_drafts_out[:, two_row_prop_w - 1].tolist() == [3, 9]
+        assert torch.equal(two_row_valid_out[:, : two_row_prop_w - 1], two_row_src_valid)
+        assert two_row_valid_out[:, two_row_prop_w - 1].tolist() == [True, True]
 
 
 @pytest.mark.skipif(

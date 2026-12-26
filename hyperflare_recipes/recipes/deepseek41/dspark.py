@@ -19,28 +19,40 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import AttentionIndices, Rotary, normalize
-from .decoder import PreparedLayer, _link_fused_mhc_layers
+from .decoder import PreparedLayer, _link_fused_mhc_layers, _needs_initial_selection
 from .head_collapse import HEAD_COLLAPSE_CHUNK_ROWS, collapse_chunk_bounds
+from .mhc_stream_init import init_mhc_streams
 
 
 #: Multi-row split proposal rungs start at 2x6-drafts5 (10 head rows).
 _DRAFT_HEAD_LIVE_GATING_MIN_ROWS = 8
+#: Monolithic BF16 dense LM-head kernels split M across tiles only at <=32 rows
+#: and >128 rows; 33..128 rows run a single M tile.
+_DRAFT_HEAD_BF16_SMALL_BAND_MAX_ROWS = 32
+_DRAFT_HEAD_BF16_SINGLE_TILE_BAND_MAX_ROWS = 128
 
 
 def _draft_head_live_gating_enabled(
-    head_rows: int, *, tensor_fp8_head: bool, has_live_counts: bool
+    head_rows: int,
+    *,
+    tensor_fp8_head: bool,
+    has_live_counts: bool,
+    bf16_tensor_head: bool = False,
 ) -> bool:
     """Return whether the draft proposal vocabulary head can skip padded rows."""
-    return bool(
-        head_rows > _DRAFT_HEAD_LIVE_GATING_MIN_ROWS
-        and not tensor_fp8_head
-        and has_live_counts
-    )
+    if head_rows <= _DRAFT_HEAD_LIVE_GATING_MIN_ROWS or tensor_fp8_head or not has_live_counts:
+        return False
+    if bf16_tensor_head:
+        return (
+            head_rows <= _DRAFT_HEAD_BF16_SMALL_BAND_MAX_ROWS
+            or head_rows > _DRAFT_HEAD_BF16_SINGLE_TILE_BAND_MAX_ROWS
+        )
+    return True
 
 
 def _draft_head_benchmark_live_rows(head_rows: int) -> int:
-    """Benchmark live-row representative clamped to the draft head capacity."""
-    return min(int(head_rows), max(128, (int(head_rows) * 2) // 3))
+    """Benchmark live-row representative at two-thirds of the draft head capacity."""
+    return min(int(head_rows), max(1, (int(head_rows) * 2) // 3))
 
 
 def _collapse_draft_head(residual, pre_mix, sample_indices):
@@ -116,6 +128,7 @@ class PreparedDraft:
                 prefill_w4a4_mx_p1_only=prefill_w4a4_mx_p1_only)
                 for i, layer in enumerate(weights.draft.layers))
             _link_fused_mhc_layers(self.layers)
+        self._needs_initial_selection = _needs_initial_selection(self.layers)
         if logit_slice is not None:
             rows = metadata.starts.numel()
             if rows <= 0 or metadata.positions.numel() % rows != 0:
@@ -140,7 +153,24 @@ class PreparedDraft:
             head_scratch_in = scratch.hidden
             head_local_out = scratch.local_logits
             head_out = scratch.logits
-        self.head_hidden = torch.zeros_like(scratch.hidden)
+        # The head normalization is functional at runtime, so this tensor is only the
+        # tuning/planning output template. Reuse the existing same-shape scratch slab
+        # instead of allocating a second full hidden-sized device tensor, guarding
+        # against storage overlap with scratch.hidden (b12x grouped-RMSNorm requires
+        # disjoint source/output storage during eager prepare/benchmark).
+        head_output = getattr(scratch, "attention_output", None)
+        if (
+            isinstance(head_output, torch.Tensor)
+            and isinstance(scratch.hidden, torch.Tensor)
+            and head_output.untyped_storage().data_ptr() == scratch.hidden.untyped_storage().data_ptr()
+        ):
+            head_output = None
+        if head_output is not None:
+            if tuple(head_output.shape) != tuple(scratch.hidden.shape):
+                raise ValueError("draft head output template must match scratch.hidden shape")
+            self.head_hidden = head_output
+        else:
+            self.head_hidden = torch.zeros_like(scratch.hidden)
         self.logit_shape, self.logit_dtype = tuple(head_out.shape), head_out.dtype
         self.local_logit_shape, self.local_logit_dtype = tuple(head_local_out.shape), head_local_out.dtype
         head = weights.head if weights.draft.draft_head is None else weights.draft.draft_head
@@ -166,6 +196,7 @@ class PreparedDraft:
             head_rows,
             tensor_fp8_head=isinstance(head, TensorFP8Weight),
             has_live_counts=getattr(metadata, "live_counts", None) is not None,
+            bf16_tensor_head=isinstance(head, torch.Tensor),
         )
         head_live_kwargs = {}
         if want_head_live_gating and _callable_accepts_kwarg(PreparedVocabularyProjection, "live_tokens_gating"):
@@ -188,11 +219,13 @@ class PreparedDraft:
 
     def __call__(self, metadata):
         embedding = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
-        incoming = (embedding[:, None, :].expand(-1, 4, -1).contiguous(),)
-        pre_mix = torch.zeros((embedding.shape[0], 4), dtype=torch.float32, device=embedding.device)
-        pre_mix[:, 0].fill_(1)
+        residual, pre_mix = init_mhc_streams(embedding)
+        incoming = (residual,)
         indices = self.window_metadata(metadata)
-        selection = (torch.full((embedding.shape[0], 512), -1, dtype=torch.int32, device=embedding.device), None, None)
+        if getattr(self, "_needs_initial_selection", True):
+            selection = (torch.full((embedding.shape[0], 512), -1, dtype=torch.int32, device=embedding.device), None, None)
+        else:
+            selection = (None, None, None)
         del embedding
         for layer in self.layers:
             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection)

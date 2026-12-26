@@ -10,8 +10,10 @@ checks strict header JSON, header/size bounds, tensor dtype/shape/offset
 contracts, overlap-free payload coverage (explicit ``align.*`` fillers are
 required to cover padding), and the non-empty ``flare.manifest`` tensor.  It
 can bind the raw manifest digest, emit/compare a deterministic package seal,
-and extract the raw manifest bytes.  Exit 0 passes, 1 reports package issues,
-2 is invalid input or an unreadable/unwritable path.
+extract the raw manifest bytes, and optionally run an external CPU unmapped
+reservation argument gate on the same package.  Exit 0 passes, 1 reports
+package or external-gate issues, and 2 is invalid input, an unreadable or
+unwritable path, or an external gate that fails without a usable report.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import sys
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+MAX_SEAL_BYTES = 1 << 20
 
 
 def _load_gate_module():
@@ -47,20 +50,121 @@ def _load_gate_module():
 _gate = _load_gate_module()
 
 
-def _read_seal(path: Path) -> dict[str, Any]:
-    payload = json.loads(
-        path.read_text(encoding="utf-8"),
-        object_pairs_hook=_gate._unique_object,
-        parse_constant=_gate._reject_constant,
-        parse_float=_gate._finite_float,
+def _seal_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        getattr(info, "st_ctime_ns", None),
     )
+
+
+def _read_seal(path: Path) -> dict[str, Any]:
+    try:
+        path_before = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: package seal cannot be read: {exc}") from exc
+    if not (stat.S_ISREG(path_before.st_mode) or stat.S_ISLNK(path_before.st_mode)):
+        raise ValueError(f"{path}: package seal must be a regular file")
+    try:
+        target_before = os.stat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: package seal cannot be read: {exc}") from exc
+    if not stat.S_ISREG(target_before.st_mode):
+        raise ValueError(f"{path}: package seal must be a regular file")
+    if (
+        stat.S_ISREG(path_before.st_mode)
+        and _seal_identity(target_before) != _seal_identity(path_before)
+    ):
+        raise ValueError(f"{path}: package seal changed while reading")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if stat.S_ISREG(path_before.st_mode):
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{path}: package seal cannot be read: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{path}: package seal must be a regular file")
+            if _seal_identity(before) != _seal_identity(target_before):
+                raise ValueError(f"{path}: package seal changed while reading")
+            if before.st_size > MAX_SEAL_BYTES:
+                raise ValueError(f"{path}: package seal exceeds 1 MiB")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(before.st_size + 1)
+                after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"{path}: package seal cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size or _seal_identity(before) != _seal_identity(after):
+        raise ValueError(f"{path}: package seal changed while reading")
+    try:
+        target = os.stat(path)
+        current = os.lstat(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: package seal changed while reading") from exc
+    if (
+        not stat.S_ISREG(target.st_mode)
+        or _seal_identity(target) != _seal_identity(before)
+        or stat.S_IFMT(current.st_mode) != stat.S_IFMT(path_before.st_mode)
+        or _seal_identity(current) != _seal_identity(path_before)
+    ):
+        raise ValueError(f"{path}: package seal changed while reading")
+    if stat.S_ISREG(path_before.st_mode):
+        if _seal_identity(current) != _seal_identity(before):
+            raise ValueError(f"{path}: package seal changed while reading")
+    else:
+        try:
+            target_final = os.stat(path)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{path}: package seal changed while reading") from exc
+        if (
+            not stat.S_ISREG(target_final.st_mode)
+            or _seal_identity(target_final) != _seal_identity(before)
+        ):
+            raise ValueError(f"{path}: package seal changed while reading")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: package seal is not valid UTF-8: {exc}") from exc
+    try:
+        payload = json.loads(
+            text,
+            object_pairs_hook=_gate._unique_object,
+            parse_constant=_gate._reject_constant,
+            parse_float=_gate._finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"{path}: package seal nesting exceeds parser limit") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"{path}: expected a package seal JSON object")
     return payload
 
 
 def _identity(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _primary_identity(path):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"expected a regular primary package file: {path}")
+    return _identity(info)
+
+
+def _check_primary(path, identity, issues, stage):
+    try:
+        current = _primary_identity(path)
+    except (OSError, ValueError) as exc:
+        issues.append(f"primary changed during {stage}: {exc}")
+        return
+    if current != identity:
+        issues.append(f"primary changed during {stage}")
 
 
 def _files(root, issues):
@@ -156,6 +260,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deployment-id", help="Exact ID to select in a multi-deployment manifest")
     parser.add_argument("--core-entry", type=Path, help="Require an export-kit hardlink tree beside the primary")
     parser.add_argument("--expected-publisher-sha256", help="Pin the packed publisher.json bytes with --core-entry")
+    parser.add_argument(
+        "--unmapped-args-gate", type=Path,
+        help="Run this CPU unmapped reservation argument gate on the audited package",
+    )
     args = parser.parse_args(argv)
     if args.expected_publisher_sha256 is not None and args.core_entry is None:
         parser.error("--expected-publisher-sha256 requires --core-entry")
@@ -168,10 +276,13 @@ def main(argv: list[str] | None = None) -> int:
             primary = args.package.lstat()
             if not stat.S_ISREG(primary.st_mode) or args.package.name == "publisher.json":
                 raise ValueError("expected a regular primary package file")
+            primary_identity = _identity(primary)
             for output in (args.seal_out, args.extract_flare_manifest, args.preparation_out):
                 if output and any(output.resolve().is_relative_to(root.resolve())
                                   for root in (args.package.parent, args.core_entry)):
                     raise ValueError("write receipts outside the checked trees")
+        else:
+            primary_identity = _primary_identity(args.package)
         result = _gate.audit_export_package(
             args.package,
             expected_flare_manifest_sha256=args.expected_flare_manifest_sha256,
@@ -181,16 +292,26 @@ def main(argv: list[str] | None = None) -> int:
             check_companions=args.check_companions,
         )
         report = result.as_dict()
-        if result.ok and args.core_entry is not None:
+        invalid_external = False
+        if result.ok:
             issues = report["issues"]
-            report["tree"] = _check_tree(args.package, args.core_entry, expected, issues)
-            final = args.package.lstat()
-            if _identity(primary) != _identity(final):
-                issues.append("primary changed during tree audit")
-            issues.sort()
-            if len(issues) > 64:
-                issues[64:] = [f"{len(issues) - 64} further tree issues omitted"]
+            _check_primary(args.package, primary_identity, issues, "package audit")
+            if args.core_entry is not None:
+                report["tree"] = _check_tree(args.package, args.core_entry, expected, issues)
+                _check_primary(args.package, primary_identity, issues, "tree audit")
+                issues.sort()
+                if len(issues) > 64:
+                    issues[64:] = [f"{len(issues) - 64} further tree issues omitted"]
             report["ok"] = not issues
+        if report["ok"] and args.unmapped_args_gate is not None:
+            unmapped = _gate.audit_unmapped_args_package(args.package, args.unmapped_args_gate)
+            report["unmapped_args"] = unmapped
+            if not unmapped["ok"]:
+                detail = unmapped["error"] or f"exit status {unmapped['exit_code']}"
+                report["issues"].append(f"unmapped args gate {detail}")
+                report["ok"] = False
+                if unmapped["invalid"]:
+                    invalid_external = True
         metadata = None
         if report["ok"] and args.preparation_out is not None:
             from _deepseek41_export_package_gate.flare_manifest_wire import project_preparation
@@ -221,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"deepseek41-export-package-gate: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
-    return 0 if report["ok"] else 1
+    return 0 if report["ok"] else (2 if invalid_external else 1)
 
 
 if __name__ == "__main__":

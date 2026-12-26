@@ -171,7 +171,7 @@ def test_prepared_batch_multi_request_packed_prefill_cuda_graph_and_validation()
         graph.replay()
         torch.cuda.synchronize()
         assert requests.status[:2].tolist() == [ERROR, RUNNING]
-        assert requests.error_code[:2].tolist() == [32, 0]
+        assert requests.error_code[:2].tolist() == [288, 0]
         assert out_lengths.tolist() == [0, 1, 0, 0]
         assert out_qsl.tolist() == [0, 0, 1, 1, 1]
         assert out_state.tolist() == [0, 2, 0, 0]
@@ -197,7 +197,7 @@ def test_prepared_batch_multi_request_packed_prefill_cuda_graph_and_validation()
         graph.replay()
         torch.cuda.synchronize()
         assert requests.status[:3].tolist() == [ERROR, RUNNING, RUNNING]
-        assert requests.error_code[:3].tolist() == [32, 0, 0]
+        assert requests.error_code[:3].tolist() == [288, 0, 0]
         assert out_lengths.tolist() == [0, 100, 32, 0]
         assert out_qsl.tolist() == [0, 0, 100, 132, 132]
         assert out_state.tolist() == [0, 2, 3, 0]
@@ -221,7 +221,7 @@ def test_prepared_batch_multi_request_packed_prefill_cuda_graph_and_validation()
         graph.replay()
         torch.cuda.synchronize()
         assert requests.status[:3].tolist() == [RUNNING, ERROR, RUNNING]
-        assert requests.error_code[:3].tolist() == [0, 32, 0]
+        assert requests.error_code[:3].tolist() == [0, 288, 0]
         assert out_lengths.tolist() == [64, 0, 32, 0]
         assert out_qsl.tolist() == [0, 64, 64, 96, 96]
         assert out_state.tolist() == [1, 0, 3, 0]
@@ -257,7 +257,7 @@ def test_prepared_batch_multi_request_packed_prefill_cuda_graph_and_validation()
         graph.replay()
         torch.cuda.synchronize()
         assert requests.status.tolist() == [ERROR, ERROR, ERROR, ERROR]
-        assert requests.error_code.tolist() == [32, 32, 32, 32]
+        assert requests.error_code.tolist() == [288, 288, 288, 288]
         assert out_lengths.tolist() == [0, 0, 0, 0]
         assert out_live[0].item() == 0
         assert out_samples.tolist() == [0, 0, 0, 0]

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,18 +30,11 @@ def _load_module_direct(name: str, path: Path):
 
 
 def _load_shadow_modules():
-    saved = {}
-    for key in (
-        "hyperflare_recipes",
-        "hyperflare_recipes.parameters",
-        "hyperflare_recipes.components",
-        "hyperflare_recipes.components.shadow_csf",
-        "hyperflare_recipes.recipes",
-        "hyperflare_recipes.recipes.deepseek41",
-        "hyperflare_recipes.recipes.deepseek41.config",
-        "hyperflare_recipes.recipes.deepseek41.shadow_accounting",
-    ):
-        saved[key] = sys.modules.get(key)
+    saved = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "hyperflare_recipes" or key.startswith("hyperflare_recipes.")
+    }
 
     pkg_root = types.ModuleType("hyperflare_recipes")
     pkg_root.__path__ = [str(REPO_ROOT / "hyperflare_recipes")]
@@ -73,11 +68,10 @@ def _load_shadow_modules():
         )
         return accounting
     finally:
-        for key, prev in saved.items():
-            if prev is None:
+        for key in list(sys.modules):
+            if key == "hyperflare_recipes" or key.startswith("hyperflare_recipes."):
                 sys.modules.pop(key, None)
-            else:
-                sys.modules[key] = prev
+        sys.modules.update(saved)
 
 
 def _csf_entries() -> dict[str, dict[str, object]]:
@@ -132,6 +126,130 @@ class ShadowAccountingHeaderTests(unittest.TestCase):
                 self.accounting.inspect_checkpoint_csf_shadow_metadata(flat, text=self.mini_text),
                 ((32, 48), (16, 32), "mxfp4"),
             )
+
+    def test_valid_container_and_symlink_entries_still_report_capacities(self) -> None:
+        entries = _csf_entries()
+        with tempfile.TemporaryDirectory() as tmp:
+            container = Path(tmp) / "container"
+            (container / "metadata").mkdir(parents=True)
+            _write_header(container / "tensors" / "shard-0.safetensors", entries)
+            (container / "manifest.json").write_text(
+                json.dumps({"shards": [{"file": "shard-0.safetensors"}]}), encoding="utf-8"
+            )
+            expected = ((32, 48), (16, 32), "mxfp4")
+            self.assertEqual(
+                self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                    container / "metadata", text=self.mini_text
+                ),
+                expected,
+            )
+            self.assertEqual(
+                self.accounting.inspect_checkpoint_csf_shadow_metadata(
+                    container, text=self.mini_text
+                ),
+                expected,
+            )
+
+            flat = Path(tmp) / "flat"
+            flat.mkdir()
+            _write_header(flat / "model.safetensors", entries)
+            link = flat / "linked.safetensors"
+            link.symlink_to(flat / "model.safetensors")
+            self.assertEqual(
+                self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                    flat, text=self.mini_text
+                ),
+                expected,
+            )
+            missing = Path(tmp) / "missing"
+            self.assertIsNone(
+                self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                    missing, text=self.mini_text
+                )
+            )
+
+    def test_present_non_regular_discovery_entries_fail_closed(self) -> None:
+        entries = _csf_entries()
+        expected_issues = (
+            "manifest.json FIFO",
+            "manifest.json dangling symlink",
+            "manifest.json directory",
+            "model.safetensors.index.json FIFO",
+            "model.safetensors.index.json dangling symlink",
+            "model.safetensors FIFO",
+            "model.safetensors dangling symlink",
+            "model.safetensors directory",
+        )
+        for issue in expected_issues:
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if issue.startswith("manifest.json"):
+                    (root / "metadata").mkdir()
+                    (root / "tensors").mkdir()
+                    target = root / "manifest.json"
+                else:
+                    (root / "metadata").mkdir()
+                    checkpoint = root / "metadata"
+                    target_name = issue.split(" ", 1)[0]
+                    target = checkpoint / target_name
+                    if issue.endswith("dangling symlink"):
+                        target.symlink_to(root / "does-not-exist")
+                    elif issue.endswith("FIFO"):
+                        os.mkfifo(target)
+                    else:
+                        target.mkdir()
+                    if issue.startswith("model.safetensors.index.json"):
+                        _write_header(checkpoint / "part-0.safetensors", entries)
+                    self._assert_strict_fails_closed(checkpoint)
+                    continue
+                if issue.endswith("dangling symlink"):
+                    target.symlink_to(root / "does-not-exist")
+                elif issue.endswith("FIFO"):
+                    os.mkfifo(target)
+                else:
+                    target.mkdir()
+                self._assert_strict_fails_closed(root / "metadata")
+
+    def test_present_non_directory_checkpoint_path_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            regular = root / "checkpoint-file"
+            regular.write_text("not a directory", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                    regular, text=self.mini_text
+                )
+            self.assertIsNone(
+                self.accounting.inspect_checkpoint_csf_shadow_metadata(regular, text=self.mini_text)
+            )
+            dangling = root / "checkpoint-dangling"
+            dangling.symlink_to(root / "missing")
+            with self.assertRaises(ValueError):
+                self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                    dangling, text=self.mini_text
+                )
+            fifo = root / "checkpoint-fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(ValueError):
+                self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                    fifo, text=self.mini_text
+                )
+            self.assertIsNone(
+                self.accounting.inspect_checkpoint_csf_shadow_metadata(
+                    root / "missing-checkpoint", text=self.mini_text
+                )
+            )
+
+    def _assert_strict_fails_closed(self, checkpoint: Path) -> None:
+        with self.assertRaises(ValueError):
+            self.accounting.inspect_checkpoint_csf_shadow_metadata_strict(
+                checkpoint, text=self.mini_text
+            )
+        self.assertIsNone(
+            self.accounting.inspect_checkpoint_csf_shadow_metadata(
+                checkpoint, text=self.mini_text
+            )
+        )
 
     def test_duplicate_header_key_fails_closed(self) -> None:
         entries = _csf_entries()
@@ -258,6 +376,152 @@ class ShadowAccountingHeaderTests(unittest.TestCase):
                     container / "metadata", text=self.mini_text
                 )
             )
+
+    def test_strict_readers_reject_fifo_and_oversize_metadata_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fifo = root / "metadata.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                self.accounting.read_metadata_mapping_strict(fifo)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                self.accounting.read_safetensors_header_strict(fifo)
+            oversized = root / "oversized.json"
+            with oversized.open("wb") as stream:
+                stream.truncate(self.accounting._MAX_METADATA_JSON_BYTES + 1)
+            with self.assertRaisesRegex(ValueError, "exceeds 128 MiB"):
+                self.accounting.read_metadata_mapping_strict(oversized)
+
+    def test_strict_readers_reject_path_replacement_after_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            metadata = root / "manifest.json"
+            metadata.write_text('{"shards":[]}', encoding="utf-8")
+            metadata_replacement = root / "manifest_replacement.json"
+            metadata_replacement.write_text('{"shards":[]}', encoding="utf-8")
+            original_read = self.accounting._read_fd_exact
+            replaced = False
+
+            def read_metadata_then_replace(fd: int, size: int, *, truncated: str) -> bytes:
+                nonlocal replaced
+                raw = original_read(fd, size, truncated=truncated)
+                if not replaced:
+                    os.replace(metadata_replacement, metadata)
+                    replaced = True
+                return raw
+
+            with mock.patch.object(
+                self.accounting, "_read_fd_exact", side_effect=read_metadata_then_replace,
+            ):
+                with self.assertRaisesRegex(ValueError, "metadata JSON changed while reading"):
+                    self.accounting.read_metadata_mapping_strict(metadata)
+
+            header = root / "model.safetensors"
+            _write_header(header, _csf_entries())
+            replacement = root / "replacement.safetensors"
+            _write_header(replacement, _csf_entries())
+            replaced = False
+
+            def read_header_then_replace(fd: int, size: int, *, truncated: str) -> bytes:
+                nonlocal replaced
+                raw = original_read(fd, size, truncated=truncated)
+                if not replaced:
+                    os.replace(replacement, header)
+                    replaced = True
+                return raw
+
+            with mock.patch.object(
+                self.accounting, "_read_fd_exact", side_effect=read_header_then_replace,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "checkpoint safetensors shard changed while reading",
+                ):
+                    self.accounting.read_safetensors_header_strict(header)
+
+    def test_strict_readers_reject_post_read_symlink_swap_to_same_inode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            metadata = root / "manifest.json"
+            metadata.write_text('{"shards":[]}', encoding="utf-8")
+            metadata_backup = root / "manifest-backup.json"
+            original_read = self.accounting._read_fd_exact
+            replaced = False
+
+            def read_metadata_then_symlink(fd: int, size: int, *, truncated: str) -> bytes:
+                nonlocal replaced
+                raw = original_read(fd, size, truncated=truncated)
+                if not replaced:
+                    os.rename(metadata, metadata_backup)
+                    metadata.symlink_to(metadata_backup)
+                    replaced = True
+                return raw
+
+            with mock.patch.object(
+                self.accounting, "_read_fd_exact", side_effect=read_metadata_then_symlink,
+            ):
+                with self.assertRaisesRegex(ValueError, "metadata JSON changed while reading"):
+                    self.accounting.read_metadata_mapping_strict(metadata)
+            self.assertTrue(metadata.is_symlink())
+
+            header = root / "model.safetensors"
+            _write_header(header, _csf_entries())
+            header_backup = root / "model-backup.safetensors"
+            replaced = False
+
+            def read_header_then_symlink(fd: int, size: int, *, truncated: str) -> bytes:
+                nonlocal replaced
+                raw = original_read(fd, size, truncated=truncated)
+                if not replaced:
+                    os.rename(header, header_backup)
+                    header.symlink_to(header_backup)
+                    replaced = True
+                return raw
+
+            with mock.patch.object(
+                self.accounting, "_read_fd_exact", side_effect=read_header_then_symlink,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "checkpoint safetensors shard changed while reading",
+                ):
+                    self.accounting.read_safetensors_header_strict(header)
+            self.assertTrue(header.is_symlink())
+
+    def test_strict_readers_accept_stable_symlinks_and_reject_swapped_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            metadata = root / "manifest.json"
+            metadata.write_text('{"shards":[]}', encoding="utf-8")
+            metadata_link = root / "manifest-link.json"
+            metadata_link.symlink_to(metadata)
+            self.assertEqual(
+                self.accounting.read_metadata_mapping_strict(metadata_link),
+                {"shards": []},
+            )
+
+            header = root / "model.safetensors"
+            _write_header(header, _csf_entries())
+            header_link = root / "model-link.safetensors"
+            header_link.symlink_to(header)
+            self.assertEqual(
+                self.accounting.read_safetensors_header_strict(header_link),
+                self.accounting.read_safetensors_header_strict(header),
+            )
+
+            replacement = root / "manifest-new.json"
+            replacement.write_text('{"shards":["x"]}', encoding="utf-8")
+            real_lstat = os.lstat
+            calls = {"n": 0}
+
+            def swap_on_post_lstat(p):
+                st = real_lstat(p)
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    os.replace(replacement, metadata)
+                return st
+
+            with mock.patch.object(self.accounting.os, "lstat", side_effect=swap_on_post_lstat):
+                with self.assertRaisesRegex(ValueError, "metadata JSON changed while reading"):
+                    self.accounting.read_metadata_mapping_strict(metadata_link)
 
 
 if __name__ == "__main__":

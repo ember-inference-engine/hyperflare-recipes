@@ -129,9 +129,9 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
     # Reset to SM120 for negative cases.
     _patch_cuda_arch(monkeypatch, capability=(12, 0))
 
-    # Wide-head (64H) decode and verify execute in single-pass extend mode above 24 tokens
+    # Wide-head (64H) decode, verify, and DSpark draft execute in single-pass extend mode
     # and enable fused MXFP8 WO strictly above 32 tokens.
-    for mode in ("decode", "verify"):
+    for mode in ("decode", "verify", "draft"):
         assert ds_attention._supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=64, heads=64,
             output_weight=w_h64, angles=split_angles, device=cuda0,
@@ -146,23 +146,24 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
                 output_weight=w_h64, angles=split_angles, device=cuda0,
             )
 
-    # Narrow-head (16H) decode stays unfused; verify enables fusion starting at 128 tokens.
+    # Narrow-head (16H) decode stays unfused; verify and draft enable fusion starting at 128 tokens.
     for tokens in (64, 128, 256):
         assert not ds_attention._supports_fused_mxfp8_wo(
             mode="decode", mla_tokens=tokens, heads=16,
             output_weight=w_tp4, angles=split_angles, device=cuda0,
         )
-    assert not ds_attention._supports_fused_mxfp8_wo(
-        mode="verify", mla_tokens=127, heads=16,
-        output_weight=w_tp4, angles=split_angles, device=cuda0,
-    )
-    assert ds_attention._supports_fused_mxfp8_wo(
-        mode="verify", mla_tokens=128, heads=16,
-        output_weight=w_tp4, angles=split_angles, device=cuda0,
-    )
+    for mode in ("verify", "draft"):
+        assert not ds_attention._supports_fused_mxfp8_wo(
+            mode=mode, mla_tokens=127, heads=16,
+            output_weight=w_tp4, angles=split_angles, device=cuda0,
+        )
+        assert ds_attention._supports_fused_mxfp8_wo(
+            mode=mode, mla_tokens=128, heads=16,
+            output_weight=w_tp4, angles=split_angles, device=cuda0,
+        )
 
-    # TP2 (32H) decode and verify switch to extend at mla_tokens * heads >= 1536 (48 tokens).
-    for mode in ("decode", "verify"):
+    # TP2 (32H) decode, verify, and draft switch to extend at mla_tokens * heads >= 1536 (48 tokens).
+    for mode in ("decode", "verify", "draft"):
         for tokens in (24, 32, 47):
             assert not ds_attention._supports_fused_mxfp8_wo(
                 mode=mode, mla_tokens=tokens, heads=32,
@@ -173,15 +174,12 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
             output_weight=w_tp2, angles=split_angles, device=cuda0,
         )
 
-    # Draft and DFly2-indexed attention stay unfused.
-    assert not ds_attention._supports_fused_mxfp8_wo(
-        mode="draft", mla_tokens=64, heads=64,
-        output_weight=w_h64, angles=split_angles, device=cuda0,
-    )
-    assert not ds_attention._supports_fused_mxfp8_wo(
-        mode="verify", mla_tokens=64, heads=64,
-        output_weight=w_h64, angles=split_angles, device=cuda0, dfly_indexed=True,
-    )
+    # DFly2-indexed attention stays unfused across both draft and verify modes.
+    for mode in ("draft", "verify"):
+        assert not ds_attention._supports_fused_mxfp8_wo(
+            mode=mode, mla_tokens=64, heads=64,
+            output_weight=w_h64, angles=split_angles, device=cuda0, dfly_indexed=True,
+        )
 
     # Small M <= 32 stays on unfused a16_tc_gemv path.
     for tokens in (1, 16, 32):
@@ -234,9 +232,9 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
 
 
 def test_wide_extend_stage_cutoffs():
-    # Wide-head (>= 32 local query heads) qualifies decode and verify for fused extend at
+    # Wide-head (>= 32 local query heads) qualifies decode, verify, and draft for fused extend at
     # mla_tokens > 32 and mla_tokens * heads >= 1536 (33+ at 64H, 48+ at 32H).
-    for mode in ("decode", "verify"):
+    for mode in ("decode", "verify", "draft"):
         for tokens in (1, 23, 24, 32):
             assert not ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=tokens, heads=64)
         assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=33, heads=64)
@@ -246,19 +244,20 @@ def test_wide_extend_stage_cutoffs():
         assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=48, heads=32)
         assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=512, heads=32)
 
-    # Narrow-head (< 32 local query heads) keeps decode in decode mode and qualifies verify at
+    # Narrow-head (< 32 local query heads) keeps decode in decode mode and qualifies verify/draft at
     # max(128, ceil(1536 / heads)) tokens (128 for 16H/24H, 192 for 8H).
     for heads in (8, 16, 24):
         for tokens in (1, 24, 64, 128, 512):
             assert not ds_attention._is_wide_extend_stage(mode="decode", mla_tokens=tokens, heads=heads)
-    for heads, cutoff in ((24, 128), (16, 128), (8, 192)):
-        assert not ds_attention._is_wide_extend_stage(mode="verify", mla_tokens=cutoff - 1, heads=heads)
-        assert ds_attention._is_wide_extend_stage(mode="verify", mla_tokens=cutoff, heads=heads)
+    for mode in ("verify", "draft"):
+        for heads, cutoff in ((24, 128), (16, 128), (8, 192)):
+            assert not ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=cutoff - 1, heads=heads)
+            assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=cutoff, heads=heads)
 
-    # Draft and prefill are handled separately from wide decode/verify gating.
+    # Prefill is routed directly in _supports_fused_mxfp8_wo, not through _is_wide_extend_stage.
     for heads in (16, 64):
         for tokens in (1, 24, 64, 128, 512):
-            assert not ds_attention._is_wide_extend_stage(mode="draft", mla_tokens=tokens, heads=heads)
+            assert not ds_attention._is_wide_extend_stage(mode="prefill", mla_tokens=tokens, heads=heads)
 
 
 def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypatch):

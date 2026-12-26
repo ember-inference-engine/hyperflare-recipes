@@ -7,10 +7,143 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 import heapq
 import json
+import math
 from math import isqrt, lcm
+import os
 from pathlib import Path
+import stat
 
 from hyperflare_recipes.components.expert_placement import ExpertPlacement, PrefillExpertStaging
+
+
+MAX_CONFIG_BYTES = 128 << 20
+_MAX_SM103_CONFIG_BYTES = MAX_CONFIG_BYTES
+
+
+def _sm103_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        getattr(info, "st_ctime_ns", None),
+    )
+
+
+def _sm103_entry_identity(info):
+    return (info.st_mode, *_sm103_identity(info))
+
+
+def _unique_sm103_field(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate SM103 preparation field: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_sm103_constant(value):
+    raise ValueError(f"invalid SM103 preparation JSON constant (non-finite): {value}")
+
+
+def _finite_sm103_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"invalid SM103 preparation JSON number (non-finite): {text}")
+    return value
+
+
+def _read_sm103_config_snapshot(path):
+    entry = Path(path)
+    # Preserve the existing missing/dangling-path behavior before snapshotting.
+    entry.resolve(strict=True)
+    try:
+        entry_before = os.lstat(entry)
+    except OSError as exc:
+        raise ValueError(f"{path}: SM103 preparation config cannot be read: {exc}") from exc
+    if not (stat.S_ISREG(entry_before.st_mode) or stat.S_ISLNK(entry_before.st_mode)):
+        raise ValueError(f"{path}: SM103 preparation config is not a regular file")
+    try:
+        target_before = os.stat(entry)
+    except OSError as exc:
+        raise ValueError(f"{path}: SM103 preparation config cannot be read: {exc}") from exc
+    if not stat.S_ISREG(target_before.st_mode):
+        raise ValueError(f"{path}: SM103 preparation config is not a regular file")
+    if _sm103_identity(target_before) != _sm103_identity(entry_before) and not stat.S_ISLNK(
+        entry_before.st_mode
+    ):
+        raise ValueError(f"{path}: SM103 preparation config changed while reading")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if stat.S_ISREG(entry_before.st_mode):
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(entry, flags)
+    except OSError as exc:
+        raise ValueError(f"{path}: SM103 preparation config cannot be read: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{path}: SM103 preparation config is not a regular file")
+            if _sm103_identity(before) != _sm103_identity(target_before):
+                raise ValueError(f"{path}: SM103 preparation config changed while reading")
+            if before.st_size > min(MAX_CONFIG_BYTES, _MAX_SM103_CONFIG_BYTES):
+                raise ValueError(
+                    f"{path}: SM103 preparation config exceeds 128 MiB"
+                )
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(before.st_size + 1)
+                after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"{path}: SM103 preparation config cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size or _sm103_identity(before) != _sm103_identity(after):
+        raise ValueError(f"{path}: SM103 preparation config changed while reading")
+    try:
+        target_after = os.stat(entry)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: SM103 preparation config changed while reading") from exc
+    if not stat.S_ISREG(target_after.st_mode) or _sm103_identity(
+        target_after
+    ) != _sm103_identity(before):
+        raise ValueError(f"{path}: SM103 preparation config changed while reading")
+    try:
+        entry_after = os.lstat(entry)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: SM103 preparation config changed while reading") from exc
+    if _sm103_entry_identity(entry_after) != _sm103_entry_identity(entry_before):
+        raise ValueError(f"{path}: SM103 preparation config changed while reading")
+    if stat.S_ISLNK(entry_before.st_mode):
+        try:
+            target_final = os.stat(entry)
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"{path}: SM103 preparation config changed while reading"
+            ) from exc
+        if not stat.S_ISREG(target_final.st_mode) or _sm103_identity(
+            target_final
+        ) != _sm103_identity(before):
+            raise ValueError(f"{path}: SM103 preparation config changed while reading")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"{path}: invalid SM103 preparation JSON (not valid UTF-8): {exc}"
+        ) from exc
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_unique_sm103_field,
+            parse_constant=_reject_sm103_constant,
+            parse_float=_finite_sm103_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(
+            f"{path}: SM103 preparation config nesting nested too deeply"
+        ) from exc
+    return value
 
 
 def packed_speculative_depth_shapes(concurrency, widths, token_capacity=None, graph_budget=64):
@@ -149,15 +282,7 @@ class SM103Config:
 
     @classmethod
     def load(cls, path):
-        path = Path(path).resolve(strict=True)
-        def unique(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError(f"duplicate SM103 preparation field: {key}")
-                result[key] = value
-            return result
-        value = json.loads(path.read_text(), object_pairs_hook=unique)
+        value = _read_sm103_config_snapshot(path)
         if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
             raise ValueError("SM103 preparation requires version 1")
         execution = value.get("execution", "reference")

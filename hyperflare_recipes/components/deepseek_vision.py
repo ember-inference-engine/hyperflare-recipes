@@ -55,6 +55,18 @@ class VisionInputs:
         # Uploads replace live pixel rows. Metadata includes a nonzero slot sentinel.
         return (self.vision_pixel_values,)
 
+    def zero_initialized_tensors(self):
+        # Allocated with torch.zeros; vision_slot is a -1 sentinel and excluded.
+        return (
+            self.vision_position_ids,
+            self.vision_merge_indices,
+            self.vision_cu_seqlens,
+            self.vision_num_patches,
+            self.vision_num_features,
+            self.vision_generation,
+            self.vision_feature_offset,
+        )
+
 
 @dataclass(frozen=True)
 class VisionScratch:
@@ -220,6 +232,10 @@ class PrefillVisionInputs:
     def buffers(self):
         return {name: getattr(self, name) for name in self.__dataclass_fields__}
 
+    def zero_initialized_tensors(self):
+        # vision_token_indices and vision_feature_slot are -1 sentinels.
+        return (self.vision_left, self.vision_right)
+
 
 class VisionState:
     def __init__(self, weights, inputs, prefill, requests, *, features, token_base, sentinel_names, feature_type,
@@ -240,6 +256,10 @@ class VisionState:
         self.generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
         self.count = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
         self.sentinels = persistent_copy(torch.stack([weights[name] for name in sentinel_names]))
+
+    def zero_initialized_tensors(self):
+        # sentinels is a persistent copy of initialized weights, not zero state.
+        return (self.generation, self.count)
 
     def visible(self, metadata):
         count = metadata.token_ids.numel()

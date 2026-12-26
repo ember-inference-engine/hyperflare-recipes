@@ -81,6 +81,33 @@ possible sign of stale payload data. The gate checks filler type and shape,
 not the producer's numbering convention, zero contents or 4096-byte header
 and payload alignment.
 
+## Optional unmapped reservation argument attestation
+
+Pass `--unmapped-args-gate PATH` to run Ember's CPU post-pack gate
+(`tools/export-kit/unmapped_args_gate.py` in the Ember repository) against
+the same package after the container and tree checks pass. That gate scans
+every captured graph on every rank for 64-bit kernel arguments that point
+into a declared reservation without a covering allocation. It runs with
+`CUDA_VISIBLE_DEVICES=""` under the current Python interpreter and receives
+the resolved primary package path as its only argument.
+
+The report gains `unmapped_args` with `ok`, `error`, `exit_code`, `gate`,
+`gate_sha256`, `package`, `summary`, `stdout_sha256`, `stderr_tail` and
+`timeout_seconds`. The summary is the gate's first JSON object line; the
+gate hash and stdout hash bind the executed tool and its printed receipt.
+The gate is not run when the container or tree check has already failed.
+Any output files (`--seal-out`, `--extract-flare-manifest`,
+`--preparation-out`) are written only after the external gate passes.
+
+Exit status `1` with a summary whose `ok` is `false` is a package finding.
+Any other non-clean result - a missing script, timeout, non-0/1 exit status,
+missing or non-JSON summary, or an exit status and summary `ok` that disagree
+- fails closed as an invalid external gate. The external gate has a
+300-second timeout. Run the gate directly or pass `--struct-mode` through
+your own wrapper for diagnostic struct scanning beyond its default
+`cublas` mode. This attestation does not replace Ember's boot verification
+of graph bindings or signatures.
+
 ## Usage and result
 
 ```sh
@@ -92,6 +119,8 @@ python3 scripts/deepseek41_export_package_gate.py model.safetensors \
   --expected-seal package.seal.json
 python3 scripts/deepseek41_export_package_gate.py model.safetensors \
   --extract-flare-manifest flare.manifest.bin
+python3 scripts/deepseek41_export_package_gate.py model.safetensors \
+  --unmapped-args-gate /path/to/ember/tools/export-kit/unmapped_args_gate.py
 ```
 
 The command prints a deterministic JSON report with `ok`, `package`, `issues`,
@@ -105,7 +134,8 @@ weight contents. Use Ember's publisher and content verification before serving.
 writes/read-only inputs; they never overwrite an existing file.
 
 Exit codes: `0` package accepted, `1` package issues found (including digest or
-seal mismatch), `2` invalid input or unreadable/unwritable path.
+seal mismatch or an external gate reporting findings), `2` invalid input,
+unreadable/unwritable path, or an unusable external gate result.
 
 ## Scope
 

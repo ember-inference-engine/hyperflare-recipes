@@ -171,7 +171,9 @@ def test_rotary_batch_reads_offsets_only_through_sanitized_state_rows(cpu_token_
     validation, present = batch.validate()
     metadata = batch.begin(validation * batch.shard.world_size, present=present)
     assert requests.status.tolist() == [RUNNING, RUNNING, RUNNING, ERROR]
-    assert requests.error_code[3].item() == 32
+    assert requests.error_code[3].item() == (
+        (paged_batch.PAGED_BATCH_ERR_VALIDATION << 8) | paged_batch.PAGED_BATCH_ERR_BASE
+    )
     assert metadata.lengths.tolist() == [1, 0, 0, 1] and metadata.state_rows.tolist() == [2, 0, 0, 3]
     assert metadata.positions.tolist() == [127, 255, -1, -1]
     assert metadata.rotary_positions[:, 0].tolist() == [147, 285, -1, -1]
@@ -217,7 +219,15 @@ def test_batch_validation_and_packing_preserve_slot_contract(cpu_token_kernels, 
     expected_status = torch.full((4,), RUNNING, dtype=batch.requests.status.dtype)
     expected_errors = torch.zeros(4, dtype=batch.requests.error_code.dtype)
     if failed:
-        expected_status[1], expected_errors[1] = ERROR, 32
+        expected_detail = (
+            paged_batch.PAGED_BATCH_ERR_PARTICIPATION
+            if fault == "missing_rank"
+            else paged_batch.PAGED_BATCH_ERR_VALIDATION
+        )
+        expected_status[1], expected_errors[1] = (
+            ERROR,
+            (expected_detail << 8) | paged_batch.PAGED_BATCH_ERR_BASE,
+        )
     torch.testing.assert_close(batch.requests.status, expected_status, rtol=0, atol=0)
     torch.testing.assert_close(batch.requests.error_code, expected_errors, rtol=0, atol=0)
 

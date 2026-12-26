@@ -12,7 +12,7 @@ allocation vector and derives deterministic average-K presets from it for
 ``--ep-shadow-profile`` or the ``--ep-shadow-layer-experts`` flag.
 
 The measured vector is the ``k2`` allocation (average ``K=2``, 80 slots over 40
-layers) recorded by the v0.4.0 pre-release receipts in
+layers) recorded by the v0.4.0 reference export receipts in
 ``ep-shadow-auto-2661/health-post-c128.json`` at
 ``dual_mode.shadow_eplb.routing.oracle_curve.elastic_active_k_layer_alloc``. It
 is zero on the six cold late layers (L30, L31, L33, L35, L38, L39), keeping

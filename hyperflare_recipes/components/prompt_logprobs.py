@@ -189,6 +189,14 @@ class PromptOutputs:
     def buffers(self):
         return dict(prompt_target_tokens=self.targets, prompt_logprobs=self.values)
 
+    def zero_buffers(self):
+        """Zero-initialized outputs eligible for export zero ranges.
+
+        ``targets`` holds persistent ``-1`` sentinels; the exporter zero-fills
+        omitted ranges at load, which would turn unstaged rows into token id 0.
+        """
+        return dict(prompt_logprobs=self.values)
+
 
 class PreparedPromptReduction:
     """Reduce one bounded row block; partial exchanges never contain vocabulary rows."""
@@ -351,7 +359,7 @@ class PromptScoring:
     def zero_ranges(self):
         from ignition.preparation.disposable import storage_ranges
 
-        return storage_ranges(self.outputs.buffers())
+        return storage_ranges(self.outputs.zero_buffers())
 
     def prepare(self, source, weight, *, vocabulary, session, coordinator, name,
                 logits_dtype=torch.bfloat16):

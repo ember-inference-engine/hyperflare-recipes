@@ -9,7 +9,8 @@ The suite is deliberately an orchestrator, not a new policy engine. It composes
 ``scripts/deepseek41_lossless_preflight.py::audit`` (lossless policy, lossy
 opt-ins, grouped rank coverage) with
 ``scripts/deepseek41_shadow_manifest_audit.py`` (exported elastic shadow and CSF
-metadata) and the manifest gate (active export flags and required fields).
+metadata), the manifest gate (active export flags and required fields), and
+``deepseek41_prepack_leak_gate.py`` (unreferenced device VMM allocations).
 It uses only the Python standard library and does
 not import torch, b12x, or ignition.
 
@@ -21,6 +22,8 @@ Inputs are optional independently:
   metadata (plain or gzip). Lossless policy fields found there are audited in
   addition to any separate ``--argv`` file, and the shadow manifest audit always
   runs on it.
+* ``--prepack-report`` accepts a pre-pack export-plan allocation report (plain
+  or gzip) audited by the pre-pack VMM leak gate.
 
 The suite does not prove numerical parity, GPU execution, or that an exported
 core boots. Those still require the documented export/qualification runs.
@@ -40,6 +43,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCHEMA_VERSION = 1
+MAX_REQUEST_DEPTH = 64
+MAX_POLICY_SOURCE_DEPTH = 64
 
 
 if str(REPO_ROOT) not in sys.path:
@@ -47,6 +52,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import deepseek41_lossless_preflight as policy
 from scripts.deepseek41_manifest_gate import _gate as manifest, read_export_json
+from scripts.deepseek41_prepack_leak_gate import _gate as prepack_leak
 
 
 def _read_input(path: Path) -> tuple[Any, dict[str, str]]:
@@ -120,8 +126,10 @@ def _environment_gate(names, allow):
     return {"status": "fail" if findings else "pass", "issues": findings, "allowed": sorted(set(allow))}
 
 
-def _policy_sources(metadata, issues, path="metadata", world=None):
+def _policy_sources(metadata, issues, path="metadata", world=None, depth=0):
     """Keep qualification context attached to the rank and policy records it governs."""
+    if depth > MAX_POLICY_SOURCE_DEPTH:
+        raise ValueError(f"{path}: policy source nesting exceeds {MAX_POLICY_SOURCE_DEPTH}")
     declared = metadata.get("world_size", world)
     if world is not None and declared != world:
         raise ValueError(f"{path}: conflicting world sizes")
@@ -131,7 +139,7 @@ def _policy_sources(metadata, issues, path="metadata", world=None):
                 raise ValueError(f"{path}: rank count disagrees with world_size={declared}")
     for name in ("preparation", "parallelism", "manifest", "metadata"):
         if isinstance(metadata.get(name), dict):
-            yield from _policy_sources(metadata[name], issues, f"{path}.{name}", declared)
+            yield from _policy_sources(metadata[name], issues, f"{path}.{name}", declared, depth + 1)
     if "reproduction_args" in metadata:
         yield f"{path}.reproduction_args", metadata["reproduction_args"]
     requested = metadata.get("precision_policy")
@@ -152,7 +160,7 @@ def _policy_sources(metadata, issues, path="metadata", world=None):
         audit = metadata["dp_ep_audit"]
         if not isinstance(audit, dict) or "precision_policy" not in audit:
             raise ValueError(f"{path}.dp_ep_audit: missing precision policy")
-        yield from _policy_sources(audit, issues, f"{path}.dp_ep_audit", declared)
+        yield from _policy_sources(audit, issues, f"{path}.dp_ep_audit", declared, depth + 1)
     evidence = {key: metadata[key] for key in (
         "argv", "model", "group", "memory_report", "ranks", "world_size", "rank", "tuning_payload", "dfly2",
         "precision_policy",
@@ -176,6 +184,9 @@ def _lossless_gate(argv_payload: Any, metadata: Any, values: Any) -> dict[str, A
             sources.extend(_policy_sources(metadata, issues))
         except ValueError as exc:
             issues.append(str(exc))
+            invalid = True
+        except RecursionError:
+            issues.append("metadata: policy sources nested too deeply")
             invalid = True
     for label, payload in sources:
         try:
@@ -209,8 +220,23 @@ def _shadow_gate(metadata: Any, num_layers: int, require_csf_capacities: bool | 
     return {"status": "pass" if audit["ok"] else "fail", "issues": issues, "audit": audit}
 
 
-def _requested_commands(payload, path="--argv"):
+def _prepack_gate(payload: Any) -> dict[str, Any]:
+    try:
+        audit = prepack_leak.audit_prepack_allocations(payload)
+    except ValueError as exc:
+        return {"status": "invalid", "issues": [str(exc)]}
+    rendered = audit.as_dict()
+    issues = [
+        f"{violation['allocation']}: {violation['reason']}"
+        for violation in rendered["violations"]
+    ]
+    return {"status": "pass" if audit.ok else "fail", "issues": issues, "audit": rendered}
+
+
+def _requested_commands(payload, path="--argv", depth=0):
     """Collect explicit export requests without treating metadata's rank-local argv as replay."""
+    if depth > MAX_REQUEST_DEPTH:
+        raise ValueError(f"{path}: command nesting exceeds {MAX_REQUEST_DEPTH}")
     if not isinstance(payload, dict):
         raise ValueError(f"{path}: expected a report object")
     for key in ("argv", "reproduction_args"):
@@ -218,15 +244,17 @@ def _requested_commands(payload, path="--argv"):
             yield f"{path}.{key}", payload[key]
     model = payload.get("model")
     if isinstance(model, dict) and "candidate" in model:
-        yield from _requested_commands(model["candidate"], f"{path}.model.candidate")
+        yield from _requested_commands(
+            model["candidate"], f"{path}.model.candidate", depth + 1,
+        )
     for key in ("manifest", "metadata", "preparation", "parallelism", "ep_shadow", "group", "memory_report",
                 "tuning_payload", "parameters", "speculation", "draft_quantization", "dfly2",
                 "dp_ep_audit", "precision_policy"):
         if isinstance(payload.get(key), dict):
-            yield from _requested_commands(payload[key], f"{path}.{key}")
+            yield from _requested_commands(payload[key], f"{path}.{key}", depth + 1)
     if isinstance(payload.get("ranks"), list):
         for index, rank in enumerate(payload["ranks"]):
-            yield from _requested_commands(rank, f"{path}.ranks[{index}]")
+            yield from _requested_commands(rank, f"{path}.ranks[{index}]", depth + 1)
 
 
 def _predispatch(receipt, metadata):
@@ -284,10 +312,12 @@ def build_report(
     allow_env: Sequence[str] = (),
     num_layers: int = manifest.DEFAULT_NUM_LAYERS,
     require_csf_capacities: bool | None = None,
+    prepack_report: Any | None = None,
+    expected_graphs: int | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic suite report from already-parsed JSON payloads."""
-    if argv_payload is None and metadata is None:
-        raise ValueError("supply at least one of --argv or --metadata")
+    if argv_payload is None and metadata is None and prepack_report is None:
+        raise ValueError("supply at least one of --argv, --metadata or --prepack-report")
     values = None
     requested = []
     command_error = None
@@ -362,6 +392,8 @@ def build_report(
                 )
             except (ValueError, OSError) as exc:
                 gates["export_inputs"] = {"status": "invalid", "issues": [str(exc)]}
+    if prepack_report is not None:
+        gates["prepack_leak"] = _prepack_gate(prepack_report)
     if env_names is not None:
         gates["export_environment"] = _environment_gate(env_names, allow_env)
     elif allow_env:
@@ -401,6 +433,42 @@ def build_report(
             gates["inspect_consistency"] = {"status": "fail" if mismatches else "pass", "issues": mismatches}
     if metadata is not None and values is None:
         gates["shadow_manifest"] = {"status": "invalid", "issues": [], "reason": "invalid manifest"}
+    if expected_graphs is not None:
+        try:
+            if type(expected_graphs) is not int or expected_graphs <= 0:
+                raise ValueError("--expected-graphs must be a positive integer")
+            observed = {}
+            if inspection is not None:
+                directory = inspection.get("directory") if isinstance(inspection, dict) else None
+                count = directory.get("graphs") if isinstance(directory, dict) else None
+                if type(count) is not int or count < 0:
+                    raise ValueError("inspect.directory.graphs must be a nonnegative integer")
+                observed["inspect"] = count
+            if isinstance(graphs, dict) and "directory" in graphs:
+                directory = graphs.get("directory")
+                count = directory.get("graphs") if isinstance(directory, dict) else None
+                if type(count) is not int or count < 0:
+                    raise ValueError("graphs.directory.graphs must be a nonnegative integer")
+                observed["graphs"] = count
+            if not observed:
+                raise ValueError("--expected-graphs requires --inspect or graphs with directory.graphs")
+            findings = [
+                f"{label}.directory.graphs {count} does not match expected {expected_graphs}"
+                for label, count in sorted(observed.items()) if count != expected_graphs
+            ]
+            if len(observed) == 2 and observed["inspect"] != observed["graphs"]:
+                findings.append(
+                    f"inspect.directory.graphs {observed['inspect']} disagrees with "
+                    f"graphs.directory.graphs {observed['graphs']}"
+                )
+            gates["expected_graphs"] = {
+                "status": "fail" if findings else "pass",
+                "issues": findings,
+                "expected": expected_graphs,
+                "observed": observed,
+            }
+        except ValueError as exc:
+            gates["expected_graphs"] = {"status": "invalid", "issues": [str(exc)]}
     issues = [f"{name}: {issue}" for name, gate in gates.items() for issue in gate["issues"]]
     statuses = {gate["status"] for gate in gates.values()}
     exit_code = 2 if "invalid" in statuses else (1 if "fail" in statuses else 0)
@@ -433,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     csf.add_argument("--csf", dest="csf", action="store_true", default=None)
     csf.add_argument("--no-csf", dest="csf", action="store_false")
     parser.add_argument("--predispatch-receipt", type=Path, help="compare native rebuild_manifest counts with preparation")
+    parser.add_argument("--prepack-report", type=Path, help="pre-pack export-plan allocation report for the leak gate")
     parser.add_argument("--graphs", type=Path, help="check served graph names from Ember graphs or inspect JSON")
     parser.add_argument("--require-packed-tool-mask", action="store_true", help="require matching split grammar planes")
     parser.add_argument("--check-tuning", action="store_true", help="check inspect startup tuning producers and bindings")
@@ -449,6 +518,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-caches", action="store_true", help="inspect preparation JSON and SQLite file presence")
     parser.add_argument("--cache-model", help="check the core cache for this model repository")
     parser.add_argument("--expected-cache-ref", help="require the resolved core cache entry to match this ref")
+    parser.add_argument("--expected-graphs", type=int,
+                        help="require inspect/graphs directory.graphs to match this positive captured graph count")
     parser.add_argument("--output", type=Path, help="optional exclusive JSON receipt path")
     args = parser.parse_args(argv)
     if args.selector_sha256 is not None and not args.selector:
@@ -461,8 +532,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--cache-model requires --check-caches")
     if not args.export_toml and any((args.run_dir, args.kernel_cache_source, args.core_cache_source, args.check_caches)):
         parser.error("cache and run directory checks require --export-toml")
-    if args.argv is None and args.metadata is None:
-        parser.error("supply at least one of --argv or --metadata")
+    if args.argv is None and args.metadata is None and args.prepack_report is None:
+        parser.error("supply at least one of --argv, --metadata or --prepack-report")
     try:
         argv_payload, argv_record = _read_input(args.argv) if args.argv is not None else (None, None)
         metadata, metadata_record = _read_input(args.metadata) if args.metadata is not None else (None, None)
@@ -471,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         names, names_record = _read_input(args.env_names) if args.env_names else (None, None)
         graphs, graphs_record = _read_input(args.graphs) if args.graphs else (None, None)
         receipt, receipt_record = _read_input(args.predispatch_receipt) if args.predispatch_receipt else (None, None)
+        prepack, prepack_record = _read_input(args.prepack_report) if args.prepack_report else (None, None)
         report = build_report(
             file_options=args if args.selector or args.forwards or args.export_toml else None,
             graphs=graphs,
@@ -488,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
             metadata=metadata,
             num_layers=args.num_layers,
             require_csf_capacities=args.csf,
+            prepack_report=prepack,
+            expected_graphs=args.expected_graphs,
         )
         report["inputs"] = {"argv": argv_record, "metadata": metadata_record}
         if args.inspect is not None:
@@ -500,6 +574,8 @@ def main(argv: list[str] | None = None) -> int:
             report["inputs"]["graphs"] = graphs_record
         if args.predispatch_receipt:
             report["inputs"]["predispatch_receipt"] = receipt_record
+        if args.prepack_report:
+            report["inputs"]["prepack_report"] = prepack_record
         rendered = render_report(report)
         if args.output is not None:
             with args.output.open("x", encoding="utf-8") as stream:

@@ -9,12 +9,15 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = REPO_ROOT / "hyperflare_recipes/recipes/deepseek41/export_package_gate.py"
@@ -317,7 +320,9 @@ class ExportPackageGateTests(unittest.TestCase):
             path = Path(tmp) / "model.safetensors"
             primary = item()
             valid = b"\x08\x02" + primary
-            for invalid in (b"\x08\x01" + primary, valid + primary, valid[:-1], valid + b"\x1a\x01\x7f",
+            for invalid in (b"\x08\x01" + primary, b"\x08\x82\x00" + primary,
+                            b"\x88\x00\x02" + primary,
+                            valid + primary, valid[:-1], valid + b"\x1a\x01\x7f",
                             b"\x0d" + struct.pack("<I", 2) + primary, b"\x09" + struct.pack("<Q", 2) + primary,
                             b"\x08\x02" + item(key=b"short"), b"\x08\x02" + item(name=b"missing"),
                             b"\x08\x02" + item(file=b"foo/../x"), b"\x08\x02" + item(name=b"a\n")):
@@ -361,6 +366,50 @@ class ExportPackageGateTests(unittest.TestCase):
                 _write_package(part, bad, b"abc", metadata=None)
                 self.assertFalse(check().ok)
                 self.assertTrue(gate.audit_export_package(path).ok)
+
+    def test_companion_path_replacement_and_identity_change_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "shard"
+            directory.mkdir()
+            part = directory / "part.safetensors"
+            _write_package(part, {"weight": _entry("U8", [3], 0, 3)}, b"abc", metadata=None)
+            real_read_header = gate._read_header
+            replaced = []
+
+            def swapping_read_header(stream, file_bytes, issues):
+                header, raw = real_read_header(stream, file_bytes, issues)
+                if not replaced:
+                    replaced.append(True)
+                    other = directory / "other.safetensors"
+                    _write_package(other, {"weight": _entry("U8", [1], 0, 1)}, b"x", metadata=None)
+                    os.replace(other, part)
+                return header, raw
+
+            with mock.patch.object(gate, "_read_header", side_effect=swapping_read_header):
+                with self.assertRaisesRegex(ValueError, "file changed while reading header"):
+                    gate._check_companion(root, ("shard", "part.safetensors"), ("weight",))
+            self.assertTrue(replaced)
+
+            _write_package(part, {"weight": _entry("U8", [3], 0, 3)}, b"abc", metadata=None)
+            real_fstat = os.fstat
+            calls = []
+
+            def unstable_fstat(fd):
+                info = real_fstat(fd)
+                calls.append(info)
+                return SimpleNamespace(
+                    st_mode=info.st_mode,
+                    st_dev=info.st_dev,
+                    st_ino=info.st_ino,
+                    st_size=info.st_size,
+                    st_mtime_ns=info.st_mtime_ns + (1 if len(calls) == 2 else 0),
+                    st_ctime_ns=info.st_ctime_ns,
+                )
+
+            with mock.patch.object(gate.os, "fstat", side_effect=unstable_fstat):
+                with self.assertRaisesRegex(ValueError, "file changed while reading header"):
+                    gate._check_companion(root, ("shard", "part.safetensors"), ("weight",))
 
     def test_metadata_tensor_read_bounds_checked_before_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -590,6 +639,85 @@ class ExportPackageGateTests(unittest.TestCase):
             deep.mkdir(parents=True)
             run(2)
 
+    def test_primary_package_rejects_fifo_and_path_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries, payload = _valid_parts()
+            package = root / "model.safetensors"
+            _write_package(package, entries, payload)
+
+            fifo = root / "fifo.safetensors"
+            os.mkfifo(fifo)
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(fifo)],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("expected a regular primary package file", proc.stderr)
+
+            directory = root / "dir.safetensors"
+            directory.mkdir()
+            with self.assertRaisesRegex(ValueError, "expected a regular primary package file"):
+                gate.audit_export_package(directory)
+
+            replacement = root / "replacement.safetensors"
+            _write_package(replacement, *_valid_parts(manifest=b"replacement-manifest"))
+            original_read = gate._read_package
+
+            def swap_after_read(*args, **kwargs):
+                result = original_read(*args, **kwargs)
+                os.replace(replacement, package)
+                return result
+
+            gate._read_package = swap_after_read
+            try:
+                report = gate.audit_export_package(package)
+            finally:
+                gate._read_package = original_read
+            self.assertFalse(report.ok)
+            self.assertIn("package path changed while reading metadata", report.issues)
+
+    def test_primary_package_detects_symlink_retarget_and_in_place_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries, payload = _valid_parts()
+            package = root / "model.safetensors"
+            _write_package(package, entries, payload)
+            other = root / "other.safetensors"
+            _write_package(other, entries, payload)
+            link = root / "link.safetensors"
+            link.symlink_to(package)
+            self.assertTrue(gate.audit_export_package(link).ok)
+            original_read = gate._read_package
+
+            def retarget_after_read(*args, **kwargs):
+                result = original_read(*args, **kwargs)
+                link.unlink()
+                link.symlink_to(other)
+                return result
+
+            gate._read_package = retarget_after_read
+            try:
+                report = gate.audit_export_package(link)
+            finally:
+                gate._read_package = original_read
+            self.assertFalse(report.ok)
+            self.assertIn("package path changed while reading metadata", report.issues)
+
+            def touch_after_read(*args, **kwargs):
+                result = original_read(*args, **kwargs)
+                stat = package.stat()
+                os.utime(package, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                return result
+
+            gate._read_package = touch_after_read
+            try:
+                report = gate.audit_export_package(package)
+            finally:
+                gate._read_package = original_read
+            self.assertFalse(report.ok)
+            self.assertIn("package changed while reading metadata", report.issues)
+
     def test_cli_pass_fail_invalid_and_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -652,6 +780,197 @@ class ExportPackageGateTests(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(duplicate_out.returncode, 2)
+
+    def test_optional_unmapped_args_gate_binds_tool_summary_and_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries, payload = _valid_parts()
+            package = root / "model.safetensors"
+            _write_package(package, entries, payload)
+            tool = root / "unmapped_args_gate.py"
+            tool.write_text(
+                "import json, os, sys\n"
+                "print(json.dumps({'ok': True, 'package': sys.argv[1],"
+                " 'graphs_scanned': 277,"
+                " 'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES')}))\n",
+                encoding="utf-8",
+            )
+            direct = gate.audit_unmapped_args_package(package, tool)
+            self.assertTrue(direct["ok"], direct)
+            self.assertFalse(direct["invalid"])
+            self.assertIsNone(direct["error"])
+            self.assertEqual(direct["exit_code"], 0)
+            self.assertEqual(direct["gate"], str(tool.resolve()))
+            self.assertEqual(direct["gate_sha256"], hashlib.sha256(tool.read_bytes()).hexdigest())
+            self.assertEqual(direct["summary"]["graphs_scanned"], 277)
+            self.assertEqual(direct["summary"]["package"], str(package.resolve()))
+            self.assertEqual(direct["summary"]["cuda_visible_devices"], "")
+            self.assertEqual(len(direct["stdout_sha256"]), 64)
+            self.assertEqual(direct["stderr_tail"], "")
+
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(package),
+                 "--unmapped-args-gate", str(tool)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["unmapped_args"], direct)
+
+    def test_unmapped_args_gate_findings_and_invalid_reports_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries, payload = _valid_parts()
+            package = root / "model.safetensors"
+            _write_package(package, entries, payload)
+            findings_tool = root / "findings_gate.py"
+            findings_tool.write_text(
+                "import json, sys\n"
+                "print(json.dumps({'ok': False, 'unmapped_total': 3, 'bad_graphs': 1}))\n"
+                "print('graph detail', file=sys.stderr)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            seal = root / "seal.json"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(package),
+                 "--unmapped-args-gate", str(findings_tool), "--seal-out", str(seal)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["unmapped_args"]["ok"])
+            self.assertFalse(report["unmapped_args"]["invalid"])
+            self.assertEqual(report["unmapped_args"]["error"], "reported findings")
+            self.assertEqual(report["unmapped_args"]["summary"]["unmapped_total"], 3)
+            self.assertIn("graph detail", report["unmapped_args"]["stderr_tail"])
+            self.assertTrue(any("unmapped args gate reported findings" in issue for issue in report["issues"]))
+            self.assertFalse(seal.exists())
+
+            cases = {
+                "exit2": (
+                    "import json, sys\nprint(json.dumps({'ok': False}))\nsys.exit(2)\n",
+                    2, "unmapped args gate exited with status 2",
+                ),
+                "malformed": ("print('not json')\n", 2, "unmapped args gate did not report a JSON summary"),
+                "inconsistent_zero": (
+                    "import json\nprint(json.dumps({'ok': False}))\n",
+                    2, "unmapped args gate reported an inconsistent summary with exit status 0",
+                ),
+                "inconsistent_one": (
+                    "import json, sys\nprint(json.dumps({'ok': True}))\nsys.exit(1)\n",
+                    2, "unmapped args gate reported an inconsistent summary with exit status 1",
+                ),
+            }
+            for name, (source, returncode, issue) in cases.items():
+                with self.subTest(name=name):
+                    tool = root / f"{name}.py"
+                    tool.write_text(source, encoding="utf-8")
+                    run = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), str(package),
+                         "--unmapped-args-gate", str(tool)],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(run.returncode, returncode, run.stderr)
+                    report = json.loads(run.stdout)
+                    self.assertFalse(report["ok"])
+                    self.assertTrue(report["unmapped_args"]["invalid"])
+                    self.assertTrue(any(issue in item for item in report["issues"]), report["issues"])
+
+            missing = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(package),
+                 "--unmapped-args-gate", str(root / "absent.py")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("unmapped args gate is not a file", missing.stderr)
+
+    def test_unmapped_args_gate_does_not_run_on_a_failing_container(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries, payload = _valid_parts()
+            package = root / "corrupt.safetensors"
+            _write_package(package, entries, payload, trailing=b"unaccounted")
+            marker = root / "ran"
+            tool = root / "marker_gate.py"
+            tool.write_text(
+                "import json, sys\n"
+                f"open({str(marker)!r}, 'w').write('ran')\n"
+                "print(json.dumps({'ok': True}))\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(package),
+                 "--unmapped-args-gate", str(tool)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["ok"])
+            self.assertNotIn("unmapped_args", report)
+            self.assertFalse(marker.exists())
+
+    def test_unmapped_args_gate_rejects_fifo_and_binds_executed_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries, payload = _valid_parts()
+            package = root / "model.safetensors"
+            _write_package(package, entries, payload)
+
+            fifo = root / "gate.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "unmapped args gate is not a file"):
+                gate.audit_unmapped_args_package(package, fifo)
+
+            marker_b = root / "b_ran"
+            tool_a = root / "gate.py"
+            tool_b = root / "gate_b.py"
+            tool_a.write_text(
+                "import json\nprint(json.dumps({'ok': True, 'which': 'A'}))\n",
+                encoding="utf-8",
+            )
+            tool_b.write_text(
+                "import json\n"
+                f"open({str(marker_b)!r}, 'w').write('B')\n"
+                "print(json.dumps({'ok': True, 'which': 'B'}))\n",
+                encoding="utf-8",
+            )
+            real_run = gate.subprocess.run
+
+            def swap_and_run(cmd, *args, **kwargs):
+                os.replace(tool_b, tool_a)
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=swap_and_run):
+                receipt = gate.audit_unmapped_args_package(package, tool_a)
+            self.assertTrue(receipt["ok"], receipt)
+            self.assertEqual(receipt["summary"]["which"], "A")
+            self.assertFalse(marker_b.exists(), "replacement gate B must never execute")
+
+            # Replacement right after snapshot read and before exec fails closed without running B.
+            tool_a.write_text(
+                "import json\nprint(json.dumps({'ok': True, 'which': 'A'}))\n",
+                encoding="utf-8",
+            )
+            tool_b.write_text(
+                "import json\n"
+                f"open({str(marker_b)!r}, 'w').write('B')\n"
+                "print(json.dumps({'ok': True, 'which': 'B'}))\n",
+                encoding="utf-8",
+            )
+            real_snapshot = gate._read_unmapped_args_gate_snapshot
+
+            def read_then_replace(path):
+                snap = real_snapshot(path)
+                os.replace(tool_b, tool_a)
+                return snap
+
+            with mock.patch.object(gate, "_read_unmapped_args_gate_snapshot", side_effect=read_then_replace):
+                with self.assertRaisesRegex(ValueError, "changed before execution"):
+                    gate.audit_unmapped_args_package(package, tool_a)
+            self.assertFalse(marker_b.exists())
 
 
 if __name__ == "__main__":

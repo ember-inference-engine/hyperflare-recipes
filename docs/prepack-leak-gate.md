@@ -9,7 +9,13 @@ it does not import torch, b12x, ignition, or Ember.
 ## Audited contract
 
 The input is a plain or gzip-compressed JSON object with an `allocations`
-list. An allocation entry carries:
+list, or `-` for standard input. The script snapshots file inputs from a bounded
+non-blocking regular file (128 MiB compressed and decompressed limits, also
+enforced on `-` stdin), rejects FIFOs, directories, devices, non-finite JSON
+constants, and duplicate fields, and verifies the opened file and path identity
+before and after reading so a swapped or replaced report cannot be audited
+silently. Stable symlinks to regular files remain accepted. An allocation
+entry carries:
 
 - `name` (required): allocation identifier such as `device-37`.
 - `size` or `size_bytes` (required): mapped byte size.

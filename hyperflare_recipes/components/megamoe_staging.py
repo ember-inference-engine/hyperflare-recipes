@@ -20,6 +20,7 @@ from b12x._lib.program_cache import program_cache
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+from hyperflare_recipes.components.megamoe_staging_zero import expert_stage_zero_ranges
 from hyperflare_recipes.components.native_operator import native_contract, native_plan
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -520,6 +521,15 @@ class PreparedExpertStage:
                 example, control, self.decision, min_cold, self.cells, self.block), (1, 1, 1)).compiled
             self.observer = prepare_triton(_observe, (control, self.decision,
                 tier.rows, triton.next_power_of_2(tier.rows)), (1, 1, 1)).compiled
+
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Exclude the runtime-initialized cold-demand history from the exported core.
+
+        ``decision`` starts at zero (direct-host execution), is cleared after
+        warmup/capture, and is runtime-initialized; host-ID ``canonical`` and
+        the residency ``mapping`` remain stored.
+        """
+        return expert_stage_zero_ranges((self,))
 
     def start(self, anchor):
         planes = [torch.empty(shape, dtype=torch.uint8, device=anchor.device) for shape in self.dest_shapes]

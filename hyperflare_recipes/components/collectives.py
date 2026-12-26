@@ -25,6 +25,7 @@ from b12x.preparation import CollectiveRequirement, PreparedCall
 
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.tuning import declare, register_finalizer
+from .ep_zero_roles import ep_zero_placeholder_tensors
 
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
@@ -2917,6 +2918,43 @@ def _ep_runtime_state(runtime, session=None) -> _EpRuntimeState:
     )
 
 
+def ep_runtime_zero_tensors(runtimes) -> tuple[torch.Tensor, ...]:
+    """Return live zero-initialized EP placeholder tensors for the accepted runtimes.
+
+    ``PreparedEpAllToAll.__init__`` creates persistent zero placeholders on
+    ``_EpRuntimeState`` when no MXFP8/prequantized scales or runtime valid-count
+    tensor exists. They are initial snapshot zeros and must be excluded from
+    stored export like other zero-initialized buffers. Only states belonging to
+    the model's finalized EP runtimes are returned, and aliases are deduplicated
+    by tensor identity.
+    """
+    accepted = tuple(runtimes)
+    accepted_ids = {id(runtime) for runtime in accepted}
+    if not accepted_ids:
+        return ()
+    seen_tensors: set[int] = set()
+    tensors: list[torch.Tensor] = []
+
+    def _collect(state) -> None:
+        if state is None:
+            return
+        for tensor in ep_zero_placeholder_tensors(state):
+            key = id(tensor)
+            if key in seen_tensors:
+                continue
+            seen_tensors.add(key)
+            tensors.append(tensor)
+
+    for runtime, state in list(_EP_RUNTIME_STATE.items()):
+        if id(runtime) in accepted_ids:
+            _collect(state)
+    for per_session in list(_EP_SESSION_RUNTIME_STATE.values()):
+        for key, entry in list(per_session.items()):
+            if key in accepted_ids and entry is not None and len(entry) > 1:
+                _collect(entry[1])
+    return tuple(tensors)
+
+
 def _resolve_ep_dispatch_buffers(
     runtime,
     *,
@@ -3402,7 +3440,9 @@ def _ep_runtime_expected_total_experts(runtime, world_size) -> int | None:
 
 
 class PreparedEpAllToAll:
-    """Graph-capturable EP All-to-All wrapper with async Dispatch/Shared-MLP overlap."""
+    """Graph-capturable EP All-to-All wrapper with async Dispatch/Combine/Shared-MLP overlap."""
+
+    supports_deferred_combine_addend = True
 
     def __init__(
         self,
@@ -3836,21 +3876,31 @@ class PreparedEpAllToAll:
         self,
         pending,
         *,
+        addend: torch.Tensor | None = None,
         dependencies=(),
     ) -> torch.Tensor:
-        """Complete a pending `start_combine()` round and return `[max_local_tokens, hidden_size]`."""
-        ep_out, addend, live, token, async_active = pending
+        """Complete a pending `start_combine()` round and return `[max_local_tokens, hidden_size]`.
+
+        Callers may pass ``addend`` either to ``start_combine()`` or here when the
+        addend is produced concurrently with the remote combine push.
+        """
+        ep_out, pending_addend, live, token, async_active = pending
+        if pending_addend is not None and addend is not None:
+            raise ValueError(
+                "PreparedEpAllToAll.finish_combine received addend in both start_combine() and finish_combine()"
+            )
+        resolved_addend = pending_addend if addend is None else addend
         output = torch.empty(
             (self.max_local_tokens, self.hidden_size),
             dtype=ep_out.dtype,
             device=ep_out.device,
         )
         if not async_active:
-            _ep_combine(ep_out, addend, live, token, output, self.handle)
+            _ep_combine(ep_out, resolved_addend, live, token, output, self.handle)
             return output
         _ep_combine_wait(
             ep_out,
-            addend,
+            resolved_addend,
             live,
             token,
             list(dependencies),

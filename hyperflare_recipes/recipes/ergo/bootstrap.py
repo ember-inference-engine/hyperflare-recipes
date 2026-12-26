@@ -57,6 +57,7 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from .contract import prepare as prepare_contract
+from .state_zero import state_zero_initialized_tensors
 from .decoder import PreparedDecoder, Scratch
 from .frontend import prepare_frontend, runtime_assets
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -658,6 +659,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         export_zero_ranges=(
             *(() if scoring is None else scoring.zero_ranges()),
             *storage_ranges(disposable),
+            *storage_ranges(state_zero_initialized_tensors(
+                requests, admission, commands, inputs, frame, sequence)),
             *completion.zero_ranges(),
         ),
         resources=(

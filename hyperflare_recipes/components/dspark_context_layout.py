@@ -94,6 +94,50 @@ def context_scratch_layout(
     )
 
 
+def context_scratch_unique_elements(
+    tokens: int,
+    hidden: int,
+    draft_layers: int,
+    *,
+    local_hidden: int | None = None,
+) -> int:
+    """Return the lifetime-packed BF16 elements one context role set requires.
+
+    This mirrors ``dspark_scratch_layout.plan_context_scratch(...).unique_elements``
+    without importing it: ``kv`` and ``normalized`` reuse the dead ``projected``
+    suffix when they fit, and output-sharded ``local_projected`` reuses ``main``.
+    The returned count is the minimum span needed from ``dp_ep.routed``; it is
+    smaller than ``context_scratch_layout(...).total_elements`` whenever those
+    aliases apply.
+    """
+    tokens = _positive_int(tokens, "context tokens")
+    hidden = _positive_int(hidden, "hidden size")
+    draft_layers = _positive_int(draft_layers, "draft layers")
+    if local_hidden is not None:
+        local_hidden = _positive_int(local_hidden, "local hidden size")
+        if local_hidden > hidden:
+            raise ValueError("local hidden size cannot exceed the full hidden size")
+    projected_capacity = tokens * hidden
+    main_capacity = tokens * hidden
+    kv_numel = tokens * CONTEXT_KV_COLUMNS_PER_LAYER * draft_layers
+    normalized_numel = tokens * CONTEXT_NORM_COLUMNS
+    used_projected = 0
+    extra = 0
+    if kv_numel <= projected_capacity:
+        used_projected = kv_numel
+    else:
+        extra += kv_numel
+    if used_projected + normalized_numel <= projected_capacity:
+        used_projected += normalized_numel
+    else:
+        extra += normalized_numel
+    if local_hidden is not None:
+        local_numel = tokens * local_hidden
+        if local_numel > main_capacity:
+            extra += local_numel
+    return projected_capacity + main_capacity + extra
+
+
 def context_scratch_reuses_routed(
     tokens: int,
     hidden: int,
@@ -102,14 +146,14 @@ def context_scratch_reuses_routed(
     *,
     local_hidden: int | None = None,
 ) -> bool:
-    """Whether an already-declared routed slab can hold the full context layout."""
+    """Whether an already-declared routed slab can hold the lifetime-packed context roles."""
     if isinstance(routed_elements, bool) or not isinstance(routed_elements, int):
         raise ValueError("routed scratch elements must be an integer")
     if routed_elements <= 0:
         return False
     return (
-        context_scratch_layout(
+        context_scratch_unique_elements(
             tokens, hidden, draft_layers, local_hidden=local_hidden
-        ).total_elements
+        )
         <= routed_elements
     )

@@ -6,10 +6,11 @@
 
 Checkpoint metadata JSON (safetensors headers, container ``manifest.json`` and flat
 ``model.safetensors.index.json``) is parsed strictly: duplicate keys, non-finite
-numbers, negative or malformed ``data_offsets``, unaligned exception byte counts,
-duplicate shard entries, duplicate CSF tensor keys across shards, and empty/non-list/absent
-container ``shards`` fail closed (raising ``ValueError`` in the strict inspector and
-returning ``None`` from ``inspect_checkpoint_csf_shadow_metadata``).
+numbers, nested-recursion, oversized or changing metadata files, negative or malformed
+``data_offsets``, unaligned exception byte counts, duplicate shard entries, duplicate CSF
+tensor keys across shards, and empty/non-list/absent container ``shards`` fail closed
+(raising ``ValueError`` in the strict inspector and returning ``None`` from
+``inspect_checkpoint_csf_shadow_metadata``).
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import struct
 
 from hyperflare_recipes.components.shadow_csf import (
@@ -33,6 +36,8 @@ _CSF_EXCEPTION_RECORD_WIDTHS: dict[str, tuple[int, str]] = {
 }
 _CSF_EXCEPTION_SUFFIXES = tuple(_CSF_EXCEPTION_RECORD_WIDTHS)
 _MAX_SAFETENSORS_HEADER_BYTES = 256 << 20
+MAX_METADATA_JSON_BYTES = 128 << 20
+_MAX_METADATA_JSON_BYTES = MAX_METADATA_JSON_BYTES
 
 _KV_PAGE_TOKENS = 128
 _KV_COMPRESSED_RECORD_BYTES = 288
@@ -314,16 +319,113 @@ def parse_metadata_json_strict(raw: bytes | str) -> object:
             parse_constant=_reject_metadata_constant,
             parse_float=_finite_metadata_float,
         )
+    except RecursionError as exc:
+        raise ValueError("checkpoint metadata JSON nested too deeply") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"malformed checkpoint metadata JSON: {exc}") from exc
 
 
+def _file_identity(info: os.stat_result) -> tuple[int | None, int, int, int, int | None]:
+    return (
+        getattr(info, "st_dev", None),
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        getattr(info, "st_ctime_ns", None),
+    )
+
+
+def _read_fd_exact(fd: int, size: int, *, truncated: str) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, min(remaining, 1 << 20))
+        if not chunk:
+            raise ValueError(truncated)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _verify_path_identity(
+    path: Path,
+    identity: tuple[int, int, int, int, int],
+    message: str,
+    *,
+    is_symlink: bool = False,
+    entry_identity: tuple[int, int, int, int, int] | None = None,
+) -> None:
+    try:
+        target_after = os.stat(path)
+        entry_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{message}: {exc}") from exc
+    if not stat.S_ISREG(target_after.st_mode) or _file_identity(target_after) != identity:
+        raise ValueError(message)
+    if is_symlink:
+        if (
+            not stat.S_ISLNK(entry_after.st_mode)
+            or entry_identity is None
+            or _file_identity(entry_after) != entry_identity
+        ):
+            raise ValueError(message)
+        try:
+            target_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"{message}: {exc}") from exc
+        if not stat.S_ISREG(target_final.st_mode) or _file_identity(target_final) != identity:
+            raise ValueError(message)
+    elif not stat.S_ISREG(entry_after.st_mode) or _file_identity(entry_after) != identity:
+        raise ValueError(message)
+
+
 def read_metadata_mapping_strict(path: Path) -> Mapping[str, object]:
     """Read and strictly parse a JSON object file, raising ``ValueError`` on any error."""
+    base_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        raw = path.read_bytes()
+        entry_before = os.lstat(path)
+        is_symlink = stat.S_ISLNK(entry_before.st_mode)
+        if is_symlink:
+            target_before = os.stat(path)
+            if not stat.S_ISREG(target_before.st_mode):
+                raise ValueError("metadata JSON path must be a regular file")
+            expected_before = _file_identity(target_before)
+            flags = base_flags
+        elif stat.S_ISREG(entry_before.st_mode):
+            expected_before = _file_identity(entry_before)
+            flags = base_flags | getattr(os, "O_NOFOLLOW", 0)
+        else:
+            raise ValueError("metadata JSON path must be a regular file")
+        entry_identity = _file_identity(entry_before)
+        fd = os.open(path, flags)
     except OSError as exc:
         raise ValueError(f"failed to read {path.name}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("metadata JSON path must be a regular file")
+        if before.st_size > min(MAX_METADATA_JSON_BYTES, _MAX_METADATA_JSON_BYTES):
+            raise ValueError("metadata JSON exceeds 128 MiB")
+        identity = _file_identity(before)
+        raw = _read_fd_exact(
+            fd,
+            before.st_size,
+            truncated="metadata JSON truncated while reading",
+        )
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"failed to read {path.name}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if _file_identity(after) != identity or identity != expected_before:
+        raise ValueError("metadata JSON changed while reading")
+    _verify_path_identity(
+        path,
+        identity,
+        f"metadata JSON changed while reading: {path.name}",
+        is_symlink=is_symlink,
+        entry_identity=entry_identity,
+    )
     try:
         parsed = parse_metadata_json_strict(raw)
     except ValueError as exc:
@@ -335,21 +437,59 @@ def read_metadata_mapping_strict(path: Path) -> Mapping[str, object]:
 
 def read_safetensors_header_strict(path: Path) -> Mapping[str, object]:
     """Read and strictly validate the JSON header of a single safetensors shard."""
-    if not path.is_file():
-        raise ValueError(f"checkpoint safetensors shard is missing: {path.name}")
+    base_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with path.open("rb") as fh:
-            prefix = fh.read(8)
-            if len(prefix) != 8:
-                raise ValueError(f"truncated safetensors header length in {path.name}")
-            (header_len,) = struct.unpack("<Q", prefix)
-            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
-                raise ValueError(f"invalid safetensors header length {header_len} in {path.name}")
-            raw = fh.read(header_len)
-            if len(raw) != header_len:
-                raise ValueError(f"truncated safetensors header payload in {path.name}")
+        entry_before = os.lstat(path)
+        is_symlink = stat.S_ISLNK(entry_before.st_mode)
+        if is_symlink:
+            target_before = os.stat(path)
+            if not stat.S_ISREG(target_before.st_mode):
+                raise ValueError(f"checkpoint safetensors shard is not a regular file: {path.name}")
+            expected_before = _file_identity(target_before)
+            flags = base_flags
+        elif stat.S_ISREG(entry_before.st_mode):
+            expected_before = _file_identity(entry_before)
+            flags = base_flags | getattr(os, "O_NOFOLLOW", 0)
+        else:
+            raise ValueError(f"checkpoint safetensors shard is not a regular file: {path.name}")
+        entry_identity = _file_identity(entry_before)
+        fd = os.open(path, flags)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError(f"checkpoint safetensors shard is missing: {path.name}") from None
     except OSError as exc:
         raise ValueError(f"failed to read checkpoint shard {path.name}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"checkpoint safetensors shard is not a regular file: {path.name}")
+        identity = _file_identity(before)
+        prefix = _read_fd_exact(
+            fd,
+            8,
+            truncated=f"truncated safetensors header length in {path.name}",
+        )
+        (header_len,) = struct.unpack("<Q", prefix)
+        if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(f"invalid safetensors header length {header_len} in {path.name}")
+        raw = _read_fd_exact(
+            fd,
+            header_len,
+            truncated=f"truncated safetensors header payload in {path.name}",
+        )
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"failed to read checkpoint shard {path.name}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if _file_identity(after) != identity or identity != expected_before:
+        raise ValueError(f"checkpoint safetensors shard changed while reading: {path.name}")
+    _verify_path_identity(
+        path,
+        identity,
+        f"checkpoint safetensors shard changed while reading: {path.name}",
+        is_symlink=is_symlink,
+        entry_identity=entry_identity,
+    )
     try:
         parsed = parse_metadata_json_strict(raw)
     except ValueError as exc:
@@ -380,6 +520,17 @@ def _read_safetensors_header(path: Path) -> Mapping[str, object] | None:
         return None
 
 
+def _entry_present(path: Path) -> bool:
+    """Return whether a path entry exists without following symlinks."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"cannot inspect checkpoint path {path}: {exc}") from exc
+    return True
+
+
 def inspect_checkpoint_csf_shadow_metadata_strict(
     checkpoint_path: str | Path,
     *,
@@ -393,25 +544,35 @@ def inspect_checkpoint_csf_shadow_metadata_strict(
     ``ValueError`` to ``None`` for capacity-inference callers) and ``export_audit`` (which fails
     closed on ``ValueError`` during pre-pack validation).
 
-    Returns ``None`` on nonexistent paths or genuinely native-scale checkpoints (zero CSF
-    exception tensors referenced or present, and no CSF container schema). Raises ``ValueError``
-    on malformed/duplicate/non-finite metadata JSON, empty/non-list/absent or duplicate container
-    ``shards``, missing shards, negative or inverted ``data_offsets``, byte lengths not divisible
-    by the encoding record width (4 for mxfp4, 2 for csf32), duplicate CSF tensor keys across
-    shards, mixed encodings, or incomplete CSF exception tensor coverage.
+    Returns ``None`` on genuinely absent checkpoint paths or genuinely native-scale checkpoints
+    (zero CSF exception tensors referenced or present, and no CSF container schema). Raises
+    ``ValueError`` on a present non-directory checkpoint path, present non-regular or dangling
+    ``manifest.json``/``model.safetensors.index.json``/``model.safetensors`` entries, incomplete
+    container layouts, malformed/duplicate/non-finite metadata JSON, empty/non-list/absent or
+    duplicate container ``shards``, missing shards, negative or inverted ``data_offsets``, byte
+    lengths not divisible by the encoding record width (4 for mxfp4, 2 for csf32), duplicate CSF
+    tensor keys across shards, mixed encodings, or incomplete CSF exception tensor coverage.
     """
     path = Path(checkpoint_path).expanduser()
-    if not path.is_dir():
+    if not _entry_present(path):
         return None
+    if not path.is_dir():
+        raise ValueError(f"checkpoint path must be a directory: {path}")
 
     shard_paths: list[Path]
     csf_indexed = False
     csf_declared = False
     container_root: Path | None = None
-    if (path.parent / "manifest.json").is_file() and (path.parent / "tensors").is_dir():
-        container_root = path.parent
-    elif (path / "manifest.json").is_file() and (path / "tensors").is_dir():
-        container_root = path
+    for candidate in (path.parent, path):
+        manifest = candidate / "manifest.json"
+        tensors = candidate / "tensors"
+        if _entry_present(manifest) or _entry_present(tensors):
+            if not manifest.is_file():
+                raise ValueError(f"checkpoint container manifest must be a regular file: {manifest}")
+            if not tensors.is_dir():
+                raise ValueError(f"checkpoint container tensors must be a directory: {tensors}")
+            container_root = candidate
+            break
 
     if container_root is not None:
         tensors_dir = container_root / "tensors"
@@ -437,7 +598,9 @@ def inspect_checkpoint_csf_shadow_metadata_strict(
         shard_paths = candidate_paths
     else:
         index_path = path / "model.safetensors.index.json"
-        if index_path.is_file():
+        if _entry_present(index_path):
+            if not index_path.is_file():
+                raise ValueError(f"checkpoint shard index must be a regular file: {index_path}")
             index_raw = read_metadata_mapping_strict(index_path)
             weight_map = index_raw.get("weight_map")
             if not isinstance(weight_map, Mapping):
@@ -457,7 +620,12 @@ def inspect_checkpoint_csf_shadow_metadata_strict(
             shard_paths = [path / fname for fname in sorted(relevant_files)]
         else:
             single = path / "model.safetensors"
-            shard_paths = [single] if single.is_file() else sorted(path.glob("*.safetensors"))
+            if _entry_present(single):
+                if not single.is_file():
+                    raise ValueError(f"checkpoint shard must be a regular file: {single}")
+                shard_paths = [single]
+            else:
+                shard_paths = sorted(path.glob("*.safetensors"))
 
     if not shard_paths:
         if csf_indexed or csf_declared:

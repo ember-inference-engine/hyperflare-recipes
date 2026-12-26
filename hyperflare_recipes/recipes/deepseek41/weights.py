@@ -10,7 +10,9 @@ from functools import partial
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import stat
 
 import torch
 
@@ -35,6 +37,7 @@ from .config import (
     MAX_ELASTIC_EP_SHADOW_EXPERTS,
     MAX_EP_SHADOW_EXPERTS,
     ModelConfig,
+    load_ep_shadow_profile,
     read_ep_shadow_layer_budgets,
     reconcile_ep_shadow_layer_budgets,
     row_shard_attention_encoder_layers,
@@ -54,6 +57,7 @@ from ignition.preparation.rebuild_manifest import (
 )
 
 _UNSET = object()
+MAX_EP_SHADOW_PROFILE_BYTES = 128 << 20
 
 
 @weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction', 'shadow_local_expert_id'))
@@ -248,105 +252,6 @@ def ep_expert_indices(
         start = rank * per_rank
         return tuple(range(start, start + per_rank))
     raise ValueError(f"unsupported EP expert layout {layout!r}; expected 'interleaved' or 'contiguous'")
-
-
-def load_ep_shadow_profile(
-    path: str | Path,
-    *,
-    num_layers: int,
-    total_experts: int,
-) -> tuple[dict[int, tuple[str, tuple[float | int, ...]]], str]:
-    """Load and validate an ``--ep-shadow-profile`` JSON file for per-layer shadow selection.
-
-    Supported top-level schemas:
-    - ``{"counts": <list|dict>}``: per-layer length-``total_experts`` non-negative finite routing counts.
-    - ``{"expert_ids": <list|dict>}``: per-layer ordered hot global expert ID lists in ``[0, total_experts)``.
-    - ``{"layers": <list|dict>}`` or bare ``<list|dict>``: shorthand for ``counts``.
-
-    Returns ``(per_layer_entries, raw_sha256_hex)`` keyed by integer layer index ``0..num_layers - 1``.
-    """
-    profile_path = Path(path).expanduser()
-    raw_bytes = profile_path.read_bytes()
-    digest = hashlib.sha256(raw_bytes).hexdigest()
-    try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid --ep-shadow-profile JSON at {profile_path}: {exc}") from exc
-
-    mode = "counts"
-    layer_source: object = payload
-    if isinstance(payload, dict):
-        schema_keys = [k for k in ("counts", "expert_ids", "layers") if k in payload]
-        if len(schema_keys) > 1:
-            raise ValueError(
-                f"--ep-shadow-profile at {profile_path} must specify at most one of 'counts', 'expert_ids', or 'layers'"
-            )
-        if len(schema_keys) == 1:
-            key = schema_keys[0]
-            mode = "expert_ids" if key == "expert_ids" else "counts"
-            layer_source = payload[key]
-
-    if isinstance(layer_source, list):
-        if len(layer_source) != num_layers:
-            raise ValueError(
-                f"--ep-shadow-profile layer list length ({len(layer_source)}) != num_layers ({num_layers})"
-            )
-        raw_layers = {idx: item for idx, item in enumerate(layer_source)}
-    elif isinstance(layer_source, dict):
-        raw_layers = {}
-        for raw_key, item in layer_source.items():
-            try:
-                layer_idx = int(raw_key)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"--ep-shadow-profile contains non-integer layer key {raw_key!r}") from exc
-            if layer_idx in raw_layers:
-                raise ValueError(f"--ep-shadow-profile contains duplicate layer key {layer_idx}")
-            raw_layers[layer_idx] = item
-        expected = set(range(num_layers))
-        if set(raw_layers) != expected:
-            missing = sorted(expected - set(raw_layers))
-            extra = sorted(set(raw_layers) - expected)
-            raise ValueError(
-                f"--ep-shadow-profile must cover layers 0..{num_layers - 1} exactly "
-                f"(missing={missing[:8]}, extra={extra[:8]})"
-            )
-    else:
-        raise ValueError(f"--ep-shadow-profile at {profile_path} must map layers via a list or JSON object")
-
-    parsed: dict[int, tuple[str, tuple[float | int, ...]]] = {}
-    for layer_idx in range(num_layers):
-        entry = raw_layers[layer_idx]
-        if not isinstance(entry, list):
-            raise ValueError(f"--ep-shadow-profile layer {layer_idx} must be a list")
-        if mode == "counts":
-            if len(entry) != total_experts:
-                raise ValueError(
-                    f"--ep-shadow-profile layer {layer_idx} counts length ({len(entry)}) != total_experts ({total_experts})"
-                )
-            counts: list[float] = []
-            for val in entry:
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
-                    raise ValueError(
-                        f"--ep-shadow-profile layer {layer_idx} count {val!r} must be a finite non-negative number"
-                    )
-                counts.append(float(val))
-            parsed[layer_idx] = ("counts", tuple(counts))
-        else:
-            ids: list[int] = []
-            seen: set[int] = set()
-            for val in entry:
-                if isinstance(val, bool) or not isinstance(val, int) or not 0 <= val < total_experts:
-                    raise ValueError(
-                        f"--ep-shadow-profile layer {layer_idx} expert ID {val!r} out of range [0, {total_experts})"
-                    )
-                if val in seen:
-                    raise ValueError(
-                        f"--ep-shadow-profile layer {layer_idx} contains duplicate expert ID {val}"
-                    )
-                seen.add(val)
-                ids.append(val)
-            parsed[layer_idx] = ("expert_ids", tuple(ids))
-    return parsed, digest
 
 
 def plan_layer_ep_shadow_experts(
@@ -578,6 +483,7 @@ class ModelWeights:
     ep_shadow_csf_w13_record_capacity: tuple[int, ...] | None = None
     ep_shadow_csf_w2_record_capacity: tuple[int, ...] | None = None
     ep_shadow_csf_quantization: str | None = None
+    scale_scratch: tuple[torch.Tensor, ...] = ()
 
     def for_narrow(self, *, vocabulary_parallel_sampling: bool = True) -> "ModelWeights":
         """Build a narrow TP-Attention + EP-local-MoE weight view sharing wide EP experts zero-copy."""
@@ -673,6 +579,7 @@ class ModelWeights:
             replicated_attention=None,
             steering=self.steering,
             narrow=None,
+            scale_scratch=self.scale_scratch,
         )
 
     @classmethod
@@ -812,6 +719,7 @@ class ModelWeights:
                     for i in range(config.layers)
                 )
                 csf_quantization = loader._ep_shadow_csf_quantization
+            scale_scratch = getattr(loader, "expert_scale_scratch_buffers", lambda: ())()
         steering = (
             None
             if steering_sidecar is None
@@ -826,7 +734,8 @@ class ModelWeights:
                      allocated_tensor_bytes(device) - before, vision, replicated_attention, steering, narrow,
                      ep_shadow_csf_w13_record_capacity=csf_w13_caps,
                      ep_shadow_csf_w2_record_capacity=csf_w2_caps,
-                     ep_shadow_csf_quantization=csf_quantization)
+                     ep_shadow_csf_quantization=csf_quantization,
+                     scale_scratch=scale_scratch)
         if not dp_ep:
             annotate_deepseek41_weights(
                 result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
@@ -907,11 +816,12 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     f"ep_shadow_experts ({self.ep_shadow_experts}) exceeds remote experts per rank ({max_remote})"
                 )
             if self.ep_shadow_profile_path is not None:
-                self._ep_shadow_profile, _ = load_ep_shadow_profile(
+                profile_entries, _ = load_ep_shadow_profile(
                     self.ep_shadow_profile_path,
                     num_layers=self.config.layers,
                     total_experts=total_experts,
                 )
+                self._ep_shadow_profile = profile_entries or None
                 profile_budgets = read_ep_shadow_layer_budgets(
                     self.ep_shadow_profile_path,
                     num_layers=self.config.layers,
@@ -954,6 +864,64 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     raise ValueError("layer_shadow_experts must enable at least one shadow slot")
                 self._ep_shadow_layer_budgets = budgets
 
+    def _max_expert_scale_scratch_count(self, *, draft: bool = False) -> int:
+        """Maximum routed expert count sharing the serialized MXFP4-CSF scale scratch."""
+        text = self.config.text
+        total_experts = int(text["n_routed_experts"])
+        target_uses_scratch = (
+            self.trellismx_source is None
+            and self.tiered_packer is None
+            and not self.share_expert_slabs
+        )
+        if self.dp_ep:
+            target_max = 0
+            if target_uses_scratch or not draft:
+                owned_target = len(
+                    ep_expert_indices(
+                        total_experts,
+                        self.shard.rank,
+                        self.shard.world_size,
+                        self.ep_expert_layout,
+                    )
+                )
+                max_shadow = (
+                    max(self._ep_shadow_layer_budgets, default=0)
+                    if self._ep_shadow_layer_budgets is not None
+                    else self.ep_shadow_experts
+                )
+                target_max = owned_target + max_shadow
+            draft_count = (
+                len(
+                    ep_expert_indices(
+                        int(self.config.draft.experts),
+                        self.shard.rank,
+                        self.shard.world_size,
+                        self.ep_expert_layout,
+                    )
+                )
+                if (self.dspark and self.config.draft is not None)
+                else 0
+            )
+            return max(target_max, draft_count)
+        target_max = total_experts if (target_uses_scratch or not draft) else 0
+        draft_count = (
+            int(self.config.draft.experts)
+            if (self.dspark and self.config.draft is not None)
+            else 0
+        )
+        return max(target_max, draft_count)
+
+    def expert_scale_scratch_buffers(self) -> tuple[torch.Tensor, ...]:
+        """Return unique persistent MXFP4-CSF scale scratch buffers owned by this loader."""
+        buffers = []
+        seen = set()
+        for pair in self._expert_scale_scratch.values():
+            for tensor in pair:
+                if id(tensor) not in seen:
+                    seen.add(id(tensor))
+                    buffers.append(tensor)
+        return tuple(buffers)
+
     def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
         if not draft and self.trellismx_source is not None:
@@ -977,7 +945,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
-            scale_compression=compression, scale_scratch=self._expert_scale_scratch)
+            scale_compression=compression, scale_scratch=self._expert_scale_scratch,
+            scale_scratch_experts=self._max_expert_scale_scratch_count(draft=draft))
 
     def _ep_shadow_csf_exception_counts(self, *, layer, total_experts, projections, scale_name):
         tensors = getattr(self.manifest, "tensors", None)

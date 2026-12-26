@@ -9,7 +9,126 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 import math
+import os
 from pathlib import Path
+import stat
+
+MAX_CHECKPOINT_CONFIG_BYTES = 16 << 20
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (stat.S_IFMT(info.st_mode), *_identity(info))
+
+
+def _unique_object(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON field {key}")
+        fields[key] = value
+    return fields
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number {text}")
+    return number
+
+
+def _reject_constant(text: str):
+    raise ValueError(f"non-finite JSON number {text}")
+
+
+def _read_checkpoint_config(metadata_path) -> object:
+    """Read one Ergo checkpoint config.json from a bounded regular-file snapshot.
+
+    Symlinks are rejected fail-closed: pure path syscalls cannot make both a
+    followed target and its entry the final observation, so a stable symlink
+    target or entry swap cannot be distinguished from a clean read.
+    """
+    path = Path(metadata_path) / "config.json"
+    try:
+        entry_before = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{path}: checkpoint config cannot be inspected: {exc}") from exc
+    if not stat.S_ISREG(entry_before.st_mode):
+        raise ValueError(f"{path}: checkpoint config must be a regular non-symlink file")
+    if entry_before.st_size > MAX_CHECKPOINT_CONFIG_BYTES:
+        raise ValueError(f"{path}: checkpoint config exceeds 16 MiB")
+    entry_identity = _identity(entry_before)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{path}: checkpoint config cannot be read: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{path}: checkpoint config must be a regular file")
+            if before.st_size > MAX_CHECKPOINT_CONFIG_BYTES:
+                raise ValueError(f"{path}: checkpoint config exceeds 16 MiB")
+            before_identity = _identity(before)
+            if before_identity != entry_identity:
+                raise ValueError(f"{path}: checkpoint config changed while opening")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(before.st_size + 1)
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"{path}: checkpoint config cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size or _identity(after) != before_identity:
+        raise ValueError(f"{path}: checkpoint config changed while reading")
+    try:
+        # Keep the final lstat as the last path observation so a
+        # regular-to-symlink same-inode swap between the post-read stat and
+        # lstat is rejected.
+        target_after = os.stat(path)
+        entry_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: checkpoint config changed while reading: {exc}") from exc
+    if (
+        not stat.S_ISREG(target_after.st_mode)
+        or _identity(target_after) != before_identity
+        or not stat.S_ISREG(entry_after.st_mode)
+        or _entry_identity(entry_after) != _entry_identity(entry_before)
+    ):
+        raise ValueError(f"{path}: checkpoint config changed while reading")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: checkpoint config is not valid UTF-8: {exc}") from exc
+    try:
+        payload = json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"{path}: checkpoint config JSON nested too deeply") from exc
+    except ValueError as exc:
+        raise ValueError(f"{path}: invalid checkpoint config JSON: {exc}") from exc
+    return payload
 
 
 def _is_positive_int(value) -> bool:
@@ -54,7 +173,7 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot, *, draft_snapshot=None) -> ModelConfig:
-        config = cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
+        config = cls.from_dict(_read_checkpoint_config(snapshot))
         if draft_snapshot is not None:
             from .dspark_config import DSparkConfig
 

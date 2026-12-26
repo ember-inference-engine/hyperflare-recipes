@@ -269,6 +269,81 @@ class ShadowManifestAuditTests(unittest.TestCase):
         self.assertFalse(audit([[0] * 384] * 40).ok)
         self.assertTrue(audit([[1] * 384] * 40).ok)
 
+    def test_budget_only_profile_bytes_bind_to_router_correction_bias(self):
+        payload = dict(
+            _elastic_manifest(),
+            ep_shadow_selection="router_correction_bias",
+        )
+        payload.pop("ep_shadow_layer_experts_preset")
+
+        def audit(profile, **overrides):
+            raw = json.dumps(profile).encode()
+            metadata = dict(
+                payload,
+                ep_shadow_profile_sha256=hashlib.sha256(raw).hexdigest(),
+                **overrides,
+            )
+            return audit_mod.audit_shadow_manifest(metadata, profile_bytes=raw)
+
+        budgets = list(K2_BUDGETS)
+        self.assertTrue(audit({"shadow_experts": budgets}).ok)
+        self.assertTrue(audit({"shadow_experts": {str(i): b for i, b in enumerate(budgets)}}).ok)
+
+        report = audit({"shadow_experts": budgets}, ep_shadow_selection="profile")
+        self.assertFalse(report.ok)
+        self.assertTrue(
+            any("budget-only profile requires router_correction_bias" in issue for issue in report.issues),
+            report.issues,
+        )
+        wrong = list(budgets)
+        wrong[3] += 1
+        report = audit({"shadow_experts": wrong})
+        self.assertFalse(report.ok)
+        self.assertTrue(any("differs from ep_shadow_layer_experts" in issue for issue in report.issues))
+        raw = json.dumps({"shadow_experts": budgets}).encode()
+        report = audit_mod.audit_shadow_manifest(
+            dict(payload, ep_shadow_profile_sha256="b" * 64),
+            profile_bytes=raw,
+        )
+        self.assertFalse(report.ok)
+        self.assertTrue(any("bytes differ" in issue for issue in report.issues))
+
+        # Routing profiles still require explicit profile selection and remain validated as routing rows.
+        routing = {"counts": [[0] * 384] * 40}
+        raw = json.dumps(routing).encode()
+        report = audit_mod.audit_shadow_manifest(
+            dict(
+                payload,
+                ep_shadow_selection="router_correction_bias",
+                ep_shadow_profile_sha256=hashlib.sha256(raw).hexdigest(),
+            ),
+            profile_bytes=raw,
+        )
+        self.assertFalse(report.ok)
+        self.assertTrue(
+            any("external routing evidence requires active profile selection" in issue for issue in report.issues),
+            report.issues,
+        )
+        profile_payload = dict(
+            _uniform_manifest(),
+            ep_shadow_selection="profile",
+        )
+        raw = json.dumps({"counts": [[1] * 384] * 40}).encode()
+        self.assertTrue(
+            audit_mod.audit_shadow_manifest(
+                dict(profile_payload, ep_shadow_profile_sha256=hashlib.sha256(raw).hexdigest()),
+                profile_bytes=raw,
+            ).ok
+        )
+
+        # A budget-only profile carrying both budgets and numeric layer keys is not accepted.
+        with self.assertRaises(ValueError):
+            audit({"shadow_experts": budgets, "0": [1] * 384})
+        # A budget-only profile is incompatible with a named preset identity.
+        report = audit({"shadow_experts": budgets}, ep_shadow_layer_experts_preset="k2")
+        self.assertFalse(report.ok)
+        self.assertTrue(any("cannot be combined with a named preset" in issue for issue in report.issues))
+
     def test_nonfinite_auxiliary_profile_numbers_are_rejected(self):
         for number in (b"NaN", b"Infinity", b"-Infinity", b"1e999"):
             raw = b'{"note":' + number + b',"expert_ids":' + json.dumps([[0, 1]] * 40).encode() + b'}'
@@ -701,6 +776,78 @@ class ShadowManifestAuditTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("shadow-manifest-audit:", result.stderr)
+
+    def test_cli_csf_flags_force_and_conflict_with_explicit_compression(self) -> None:
+        native = {
+            "expert_scale_compression": "native",
+            "ep_shadow_experts": 2,
+            "ep_shadow_selection": "router_correction_bias",
+        }
+        cases = (
+            (_elastic_manifest(), [], 0, []),
+            (_elastic_manifest(), ["--csf"], 0, []),
+            (
+                _elastic_manifest(),
+                ["--no-csf"],
+                1,
+                ["requested CSF mode conflicts"],
+            ),
+            (native, [], 0, []),
+            (native, ["--no-csf"], 0, []),
+            (native, ["--csf"], 1, ["requested CSF mode conflicts"]),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for manifest, flags, returncode, expected in cases:
+                with self.subTest(flags=flags, compression=manifest["expert_scale_compression"]):
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), str(path), *flags],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, returncode, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["ok"], returncode == 0)
+                    for issue in expected:
+                        self.assertIn(issue, " ".join(report["issues"]))
+
+    def test_cli_csf_flag_requires_signed_capacities_and_reports_forced_gaps(self) -> None:
+        missing = _uniform_manifest()
+        del missing["ep_shadow_csf_w13_record_capacity"]
+        omitted_encoding = {
+            "ep_shadow_experts": 2,
+            "ep_shadow_selection": "router_correction_bias",
+            "ep_shadow_csf_w13_record_capacity": [64] * 40,
+            "ep_shadow_csf_w2_record_capacity": [32] * 40,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(json.dumps(missing), encoding="utf-8")
+            for flags in ([], ["--csf"]):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), str(path), *flags],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["ok"])
+                self.assertTrue(any(
+                    "missing signed ep_shadow_csf_w13_record_capacity" in issue
+                    for issue in report["issues"]
+                ))
+            path.write_text(json.dumps(omitted_encoding), encoding="utf-8")
+            for flags, returncode in ((["--csf"], 0), (["--no-csf"], 1), (["--num-layers", "2"], 1)):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), str(path), *flags],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, returncode, result.stderr)
+            for flags in (["--csf", "--no-csf"], ["--csf", "--num-layers", "0"]):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), str(path), *flags],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
 
 
 if __name__ == "__main__":

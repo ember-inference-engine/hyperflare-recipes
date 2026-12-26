@@ -44,6 +44,26 @@ def _resolve_summary_words(required_words: int, runtime) -> int:
     return required_words
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
 
+# High-byte diagnostic bitmask encoded as (detail << 8) | INVALID_DISTRIBUTION
+# when _complete_block rejects a row.
+DIST_ERR_LIVENESS = 1
+DIST_ERR_TARGET_INVALID = 2
+DIST_ERR_TARGET_MASS = 4
+DIST_ERR_DRAFT_INVALID = 8
+DIST_ERR_DRAFT_MASS = 16
+DIST_ERR_DRAFT_PROB = 32
+DIST_ERR_DRAFT_TOKEN = 64
+DIST_ERR_NO_WINNER = 128
+
+_DIST_ERR_LIVENESS = tl.constexpr(DIST_ERR_LIVENESS)
+_DIST_ERR_TARGET_INVALID = tl.constexpr(DIST_ERR_TARGET_INVALID)
+_DIST_ERR_TARGET_MASS = tl.constexpr(DIST_ERR_TARGET_MASS)
+_DIST_ERR_DRAFT_INVALID = tl.constexpr(DIST_ERR_DRAFT_INVALID)
+_DIST_ERR_DRAFT_MASS = tl.constexpr(DIST_ERR_DRAFT_MASS)
+_DIST_ERR_DRAFT_PROB = tl.constexpr(DIST_ERR_DRAFT_PROB)
+_DIST_ERR_DRAFT_TOKEN = tl.constexpr(DIST_ERR_DRAFT_TOKEN)
+_DIST_ERR_NO_WINNER = tl.constexpr(DIST_ERR_NO_WINNER)
+
 
 @triton.jit
 def _prepare_proposal_step_gates(
@@ -1214,28 +1234,34 @@ def _complete_block(
     Valid,
     Increment,
     Survival,
-    WIDTH: tl.constexpr,
-    WORLD: tl.constexpr,
-    RANK_PAD: tl.constexpr,
-    CAPACITY: tl.constexpr,
-    BATCH: tl.constexpr,
-    VOCAB: tl.constexpr,
-    RUNNING: tl.constexpr,
-    RESERVATION: tl.constexpr,
-    HAS_LIMITS: tl.constexpr,
-    WORDS: tl.constexpr,
-    SURVIVAL: tl.constexpr,
-    POSITIONS: tl.constexpr,
+    ErrorDetail=None,
+    WIDTH: tl.constexpr = 1,
+    WORLD: tl.constexpr = 1,
+    RANK_PAD: tl.constexpr = 1,
+    CAPACITY: tl.constexpr = 1,
+    BATCH: tl.constexpr = 1,
+    VOCAB: tl.constexpr = 1,
+    RUNNING: tl.constexpr = 1,
+    RESERVATION: tl.constexpr = 1,
+    HAS_LIMITS: tl.constexpr = False,
+    WORDS: tl.constexpr = 32,
+    SURVIVAL: tl.constexpr = 1,
+    POSITIONS: tl.constexpr = 1,
+    HAS_ERROR_DETAIL: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     rank = tl.arange(0, RANK_PAD)
     records = Selected + (row * WORLD + rank) * WORDS
     limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
-    valid = (
+    live_ok = (
         (limit >= 1)
         & (limit <= WIDTH)
         & _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
     )
+    valid = live_ok
+    if HAS_ERROR_DETAIL:
+        detail = tl.full((), 0, tl.int32)
+        detail = tl.where(live_ok, detail, detail | _DIST_ERR_LIVENESS)
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
     offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
@@ -1247,20 +1273,28 @@ def _complete_block(
     for step in tl.static_range(WIDTH):
         if step < limit:
             mass = tl.sum(tl.load(records + 2 * (WORDS // 4) + step, rank < WORLD, other=0.0), 0)
-            valid &= (tl.abs(mass - 1) <= 1e-4) & tl.load(TargetValid + row * WIDTH + step)
+            target_ok = tl.load(TargetValid + row * WIDTH + step)
+            mass_ok = tl.abs(mass - 1) <= 1e-4
+            valid &= mass_ok & target_ok
+            if HAS_ERROR_DETAIL:
+                detail = tl.where(target_ok, detail, detail | _DIST_ERR_TARGET_INVALID)
+                detail = tl.where(mass_ok, detail, detail | _DIST_ERR_TARGET_MASS)
             if step < WIDTH - 1:
                 if step < limit - 1:
                     qmass = tl.sum(tl.load(records + 3 * (WORDS // 4) + step, rank < WORLD, other=0.0), 0)
                     token = tl.load(Drafts + row * (WIDTH - 1) + step)
                     q = tl.sum(tl.load(records + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
                     p = tl.sum(tl.load(records + step, rank < WORLD, other=0.0), 0)
-                    valid &= (
-                        (tl.abs(qmass - 1) <= 1e-4)
-                        & (q > 0)
-                        & (token >= 0)
-                        & (token < VOCAB)
-                        & tl.load(DraftValid + row * (WIDTH - 1) + step)
-                    )
+                    draft_ok = tl.load(DraftValid + row * (WIDTH - 1) + step)
+                    qmass_ok = tl.abs(qmass - 1) <= 1e-4
+                    q_ok = q > 0
+                    token_ok = (token >= 0) & (token < VOCAB)
+                    valid &= qmass_ok & q_ok & token_ok & draft_ok
+                    if HAS_ERROR_DETAIL:
+                        detail = tl.where(draft_ok, detail, detail | _DIST_ERR_DRAFT_INVALID)
+                        detail = tl.where(qmass_ok, detail, detail | _DIST_ERR_DRAFT_MASS)
+                        detail = tl.where(q_ok, detail, detail | _DIST_ERR_DRAFT_PROB)
+                        detail = tl.where(token_ok, detail, detail | _DIST_ERR_DRAFT_TOKEN)
                     log_prefix = tl.minimum(log_prefix + tl.log(p) - tl.log(q), 0.0)
                     prefix = tl.exp(log_prefix)
                     probability = prefix
@@ -1307,12 +1341,17 @@ def _complete_block(
     target_ids = tl.load(correction + 4, rank < WORLD, other=0.0)
     target_token = tl.sum(tl.where(rank == target_rank, target_ids, 0.0), 0).to(tl.int64)
     next_token = tl.where(has_residual, next_token, target_token)
-    valid &= has_residual | (target_max > -float("inf"))
+    winner_ok = has_residual | (target_max > -float("inf"))
+    valid &= winner_ok
+    if HAS_ERROR_DETAIL:
+        detail = tl.where(winner_ok, detail, detail | _DIST_ERR_NO_WINNER)
     draft = tl.load(Drafts + row * (WIDTH - 1) + step_ids, step_ids < WIDTH - 1, other=-1)
     output = tl.where(step_ids < accepted, draft, next_token)
     tl.store(Tokens + row * WIDTH + step_ids, tl.where(valid & (step_ids <= accepted), output, -1), step_ids < WIDTH)
     tl.store(Survival + row * SURVIVAL + step_ids, tl.where(valid, survivals, -1.0), step_ids < SURVIVAL)
     tl.store(Valid + row, valid)
+    if HAS_ERROR_DETAIL:
+        tl.store(ErrorDetail + row, tl.where(valid, 0, detail))
     tl.store(Offered + row, tl.minimum(tl.maximum(limit - 1, 0), WIDTH - 1))
     tl.store(Accepted + row, tl.where(valid, accepted, 0))
     tl.store(Count + row, tl.where(valid, accepted + 1, 0))
@@ -2070,6 +2109,8 @@ class PreparedVocabularyBlockVerification:
         # same compiled computation while retaining their own global token IDs.
         self.vocabulary_offset = persistent_copy(torch.tensor([start], dtype=torch.int32, device=device))
         self.output = SpeculativeAcceptance.allocate(b, w, device) if output is None else output
+        if getattr(self.output, "error_detail", None) is None:
+            self.output.error_detail = torch.zeros((b,), dtype=torch.int32, device=device)
         self.output.validate(b, w, device)
         self.draw_reservation = 4 * ((w + 1 + 3) // 4)
         self.summary_words = _resolve_summary_words(max(SUMMARY_WORDS, 4 * triton.next_power_of_2(w)), runtime)
@@ -2231,6 +2272,7 @@ class PreparedVocabularyBlockVerification:
                 out.valid,
                 out.rng_increment,
                 out.survival,
+                out.error_detail,
             ),
             (b, 1, 1),
             WIDTH=w,
@@ -2245,6 +2287,7 @@ class PreparedVocabularyBlockVerification:
             WORDS=self.summary_words,
             SURVIVAL=out.survival.shape[1],
             POSITIONS=triton.next_power_of_2(max(w, out.survival.shape[1])),
+            HAS_ERROR_DETAIL=True,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -2264,6 +2307,7 @@ class PreparedVocabularyBlockVerification:
             values["sample_indices"] = self.sample_indices
             values["sample_limits"] = self.sample_limits
         values.update({"output." + name: getattr(self.output, name) for name in self.output.__dataclass_fields__})
+        values["output.error_detail"] = self.output.error_detail
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()}
         names = {id(value): name for name, value in values.items()}
         for operation in self.kernels:
@@ -2291,6 +2335,7 @@ class PreparedVocabularyBlockVerification:
         if token_limits is not None:
             _tensor(token_limits, (self.batch,), torch.int32, target_probs.device, "token limits")
         out = SpeculativeAcceptance.allocate(self.batch, self.width, target_probs.device)
+        out.error_detail = torch.zeros((self.batch,), dtype=torch.int32, device=target_probs.device)
         local = {name: torch.empty(shape, dtype=dtype, device=target_probs.device)
                  for name, (shape, dtype) in self.local_layout.items()
                  if name not in ("p", "q", "drafts", "draft_valid", "target_valid", "limits",
@@ -2301,6 +2346,7 @@ class PreparedVocabularyBlockVerification:
                      draft_tile_masses=draft_tile_masses, target_tile_masses=target_tile_masses,
                      sample_indices=sample_indices, sample_limits=sample_limits)
         local.update({"output." + name: getattr(out, name) for name in out.__dataclass_fields__})
+        local["output.error_detail"] = out.error_detail
         partials, selected, residual, summary, finish = self.kernels
         for operation in (partials, selected, residual, summary, finish):
             if operation is None:

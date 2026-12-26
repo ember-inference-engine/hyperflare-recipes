@@ -519,6 +519,176 @@ class VocabSamplingSynthesisCpuTests(unittest.TestCase):
         self.assertIn("for operation in self.commit_meta_steps:", src)
         self.assertIn("if self.batched_normalize is not None:", src)
 
+    def test_error_subcode_and_packed_spec_isolation_ast_and_oracle(self) -> None:
+        components = REPO_ROOT / "hyperflare_recipes/components"
+
+        def _extract_int_constants(tree: ast.Module) -> dict[str, int]:
+            out: dict[str, int] = {}
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    if isinstance(node.value, ast.Constant) and type(node.value.value) is int:
+                        out[node.targets[0].id] = node.value.value
+            return out
+
+        # 1. vocabulary_sampling.py: DIST_ERR_* bitmask constants & _complete_block optional ErrorDetail ABI.
+        vs_src = VOCAB_SAMPLING_PY.read_text(encoding="utf-8")
+        vs_tree = ast.parse(vs_src, filename=str(VOCAB_SAMPLING_PY))
+        vs_consts = _extract_int_constants(vs_tree)
+        dist_bits = {
+            "DIST_ERR_LIVENESS": 1,
+            "DIST_ERR_TARGET_INVALID": 2,
+            "DIST_ERR_TARGET_MASS": 4,
+            "DIST_ERR_DRAFT_INVALID": 8,
+            "DIST_ERR_DRAFT_MASS": 16,
+            "DIST_ERR_DRAFT_PROB": 32,
+            "DIST_ERR_DRAFT_TOKEN": 64,
+            "DIST_ERR_NO_WINNER": 128,
+        }
+        for name, expected in dist_bits.items():
+            self.assertEqual(vs_consts.get(name), expected, name)
+        self.assertEqual(sum(dist_bits.values()), 0xFF)
+
+        vs_funcs = {n.name: n for n in vs_tree.body if isinstance(n, ast.FunctionDef)}
+        cb_fn = vs_funcs["_complete_block"]
+        cb_args = cb_fn.args.args
+        cb_defaults = dict(zip((a.arg for a in cb_args[-len(cb_fn.args.defaults):]), cb_fn.args.defaults))
+        self.assertIn("ErrorDetail", cb_defaults)
+        self.assertIsInstance(cb_defaults["ErrorDetail"], ast.Constant)
+        self.assertIsNone(cb_defaults["ErrorDetail"].value)
+        self.assertIn("HAS_ERROR_DETAIL", cb_defaults)
+        self.assertIs(cb_defaults["HAS_ERROR_DETAIL"].value, False)
+        self.assertIn("HAS_ERROR_DETAIL=True", vs_src)
+
+        # Verify all 8 predicates encode distinct non-overlapping high-byte subcodes over base=1.
+        for bit in dist_bits.values():
+            encoded = (bit << 8) | 1
+            self.assertEqual(encoded & 0xFF, 1)
+            self.assertEqual(encoded >> 8, bit)
+            self.assertGreaterEqual(encoded, 256)
+
+        # 2. speculation.py: optional SpeculativeAcceptance.error_detail & _fused_speculative_commit_kernel ABI.
+        spec_path = components / "speculation.py"
+        spec_src = spec_path.read_text(encoding="utf-8")
+        spec_tree = ast.parse(spec_src, filename=str(spec_path))
+        spec_funcs = {n.name: n for n in spec_tree.body if isinstance(n, ast.FunctionDef)}
+        fc_fn = spec_funcs["_fused_speculative_commit_kernel"]
+        fc_args = fc_fn.args.args
+        fc_defaults = dict(zip((a.arg for a in fc_args[-len(fc_fn.args.defaults):]), fc_fn.args.defaults))
+        self.assertIn("AccErrorDetail", fc_defaults)
+        self.assertIsNone(fc_defaults["AccErrorDetail"].value)
+        self.assertIn("HAS_ERROR_DETAIL", fc_defaults)
+        self.assertIs(fc_defaults["HAS_ERROR_DETAIL"].value, False)
+        self.assertIn("and error_detail is None", spec_src)
+        self.assertIn("HAS_ERROR_DETAIL=has_error_detail", spec_src)
+        # Keep SpeculativeAcceptance dataclass fields at the 7 broadcast-layout tensors
+        # so vars(SpeculativeAcceptance.allocate(...)) and __dataclass_fields__ callers stay unchanged.
+        sa_cls = next(n for n in spec_tree.body if isinstance(n, ast.ClassDef) and n.name == "SpeculativeAcceptance")
+        sa_fields = [n.target.id for n in sa_cls.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)]
+        self.assertEqual(
+            sa_fields,
+            ["token_ids", "proposed_count", "accepted_drafts", "offered_drafts", "valid", "rng_increment", "survival"],
+        )
+
+        # 3. paged_batch.py: PAGED_BATCH_ERR_* constants and encoding in both fused and fallback paths.
+        pb_path = components / "paged_batch.py"
+        pb_src = pb_path.read_text(encoding="utf-8")
+        pb_tree = ast.parse(pb_src, filename=str(pb_path))
+        pb_consts = _extract_int_constants(pb_tree)
+        self.assertEqual(pb_consts.get("PAGED_BATCH_ERR_BASE"), 32)
+        self.assertEqual(pb_consts.get("PAGED_BATCH_ERR_VALIDATION"), 1)
+        self.assertEqual(pb_consts.get("PAGED_BATCH_ERR_PARTICIPATION"), 2)
+        self.assertEqual((pb_consts["PAGED_BATCH_ERR_VALIDATION"] << 8) | 32, 288)
+        self.assertEqual((pb_consts["PAGED_BATCH_ERR_PARTICIPATION"] << 8) | 32, 544)
+        self.assertEqual(
+            ((pb_consts["PAGED_BATCH_ERR_VALIDATION"] | pb_consts["PAGED_BATCH_ERR_PARTICIPATION"]) << 8) | 32,
+            800,
+        )
+
+        # 4. packed_speculation.py: ERROR(3) exclusion before and after propose() + split verify parity.
+        ps_path = components / "packed_speculation.py"
+        ps_src = ps_path.read_text(encoding="utf-8")
+        ps_tree = ast.parse(ps_src, filename=str(ps_path))
+        ps_funcs = {n.name: n for n in ps_tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertIn("_exclude_errored_submitted_kernel", ps_funcs)
+        ex_fn = ps_funcs["_exclude_errored_submitted_kernel"]
+        self.assertEqual(ex_fn.args.args[-1].arg, "USE_PDL")
+        self.assertIs(ex_fn.args.defaults[-1].value, False)
+        self.assertEqual(ps_src.count("_exclude_errored_submitted_kernel"), 3)
+
+        # Pure-Python cohort oracle mirroring packed_speculation + causal_prefix + commit.
+        def _sim_round(
+            *,
+            statuses_before: list[int],
+            errors_before: list[int],
+            propose_fault: str | None,
+            split_mode: bool,
+        ) -> tuple[list[int], list[int], list[int], bool]:
+            n = len(statuses_before)
+            statuses = list(statuses_before)
+            errors = list(errors_before)
+            submitted = [st not in (2, 3) for st in statuses]
+            active = [st == 1 for st in statuses]
+            if propose_fault == "batch_validate_lane1":
+                statuses[1] = 3
+                errors[1] = 288
+                active[1] = False
+            elif propose_fault == "running_corrupt_lane1":
+                active[1] = False
+            # Post-propose ERROR(3) exclusion.
+            submitted = [sub and (statuses[i] != 3) for i, sub in enumerate(submitted)]
+            source_valid = list(active)
+            if split_mode:
+                cur_submitted = [statuses[i] not in (2, 3) for i in range(n)]
+                cohort_match = submitted == cur_submitted
+                source_valid = [sv and cohort_match for sv in source_valid]
+            else:
+                cohort_match = True
+            # Fail-closed causal_prefix allocation.
+            bad = [submitted[i] and (not source_valid[i]) for i in range(n)]
+            admitted = [False] * n if any(bad) else list(submitted)
+            q_lengths = [4 if adm else 0 for adm in admitted]
+            # Speculative commit status/error update.
+            for i in range(n):
+                enabled = statuses[i] == 1
+                valid = admitted[i] and (1 <= q_lengths[i] <= 4)
+                if enabled and not valid:
+                    statuses[i] = 3
+                    errors[i] = 6
+            return statuses, errors, q_lengths, cohort_match
+
+        for split_mode in (False, True):
+            st, err, ql, cm = _sim_round(
+                statuses_before=[1, 1, 1],
+                errors_before=[0, 0, 0],
+                propose_fault="batch_validate_lane1",
+                split_mode=split_mode,
+            )
+            self.assertTrue(cm)
+            self.assertEqual(st, [1, 3, 1])
+            self.assertEqual(err, [0, 288, 0])
+            self.assertEqual(ql, [4, 0, 4])
+
+            st2, err2, ql2, cm2 = _sim_round(
+                statuses_before=[1, 3, 1],
+                errors_before=[0, 544, 0],
+                propose_fault=None,
+                split_mode=split_mode,
+            )
+            self.assertTrue(cm2)
+            self.assertEqual(st2, [1, 3, 1])
+            self.assertEqual(err2, [0, 544, 0])
+            self.assertEqual(ql2, [4, 0, 4])
+
+            st3, err3, ql3, _ = _sim_round(
+                statuses_before=[1, 1, 1],
+                errors_before=[0, 0, 0],
+                propose_fault="running_corrupt_lane1",
+                split_mode=split_mode,
+            )
+            self.assertEqual(st3, [3, 3, 3])
+            self.assertEqual(err3, [6, 6, 6])
+            self.assertEqual(ql3, [0, 0, 0])
+
 
 if __name__ == "__main__":
     unittest.main()

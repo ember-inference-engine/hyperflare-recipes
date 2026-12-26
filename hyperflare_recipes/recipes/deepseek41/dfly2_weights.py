@@ -121,6 +121,7 @@ class DFly2Weights:
     draft_head: object | None = None
     confidence_head: torch.Tensor | None = None
     allocated_bytes: int = 0
+    scale_scratch: tuple[torch.Tensor, ...] = ()
 
     @classmethod
     def load(
@@ -299,6 +300,9 @@ class DFly2Weights:
             draft_head = nvfp4_draft_head(target_head)
         elif draft_head_quantization == "mxfp8":
             draft_head = mxfp8_draft_head(target_head)
+        scale_scratch_buffers = tuple(
+            dict.fromkeys(tensor for pair in scale_scratch.values() for tensor in pair)
+        )
         return cls(
             layers=tuple(layers),
             mtp_fusion=mtp_fusion,
@@ -307,4 +311,5 @@ class DFly2Weights:
             draft_head=draft_head,
             confidence_head=None,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            scale_scratch=scale_scratch_buffers,
         )

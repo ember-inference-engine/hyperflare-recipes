@@ -107,6 +107,21 @@ class ContextScratchPlan:
         return self.legacy_bytes - self.unique_bytes
 
 
+@dataclass(frozen=True)
+class ContextScratchMaterialization:
+    """Where ``PreparedContext`` materializes one context scratch role."""
+
+    role: str
+    backing: str  # "projected", "main", "routed", or "dedicated"
+    offset: int = 0
+
+    def __post_init__(self) -> None:
+        if self.backing not in ("projected", "main", "routed", "dedicated"):
+            raise ValueError(f"unsupported context scratch materialization {self.backing!r}")
+        if type(self.offset) is not int or self.offset < 0:
+            raise ValueError("context scratch materialization offset must be a non-negative integer")
+
+
 def plan_context_scratch(
     tokens: int,
     hidden: int,
@@ -187,6 +202,55 @@ def plan_context_scratch(
         projected_elements=projected_capacity,
         main_elements=main_capacity,
     )
+
+
+def context_scratch_materialization_targets(
+    plan: ContextScratchPlan,
+    *,
+    routed: bool,
+) -> tuple[ContextScratchMaterialization, ...]:
+    """Return the backing storage and element offset for each context scratch role.
+
+    In fallback mode the root ``projected`` and ``main`` declarations are
+    materialized once and aliased views slice those exact backings; any other
+    dedicated view allocates its own tensor.  In routed mode every role,
+    including dedicated extra views, is a view into the single declared routed
+    slab in the same element order used by ``unique_elements``.
+    """
+    if not isinstance(routed, bool):
+        raise ValueError("routed must be a bool")
+    targets: list[ContextScratchMaterialization] = []
+    main_base = plan.projected_elements
+    cursor = main_base + plan.main_elements
+    for view in plan.views:
+        if routed:
+            if view.role == CONTEXT_PROJECTED_ROLE:
+                backing, offset = "routed", 0
+            elif view.role == CONTEXT_MAIN_ROLE:
+                backing, offset = "routed", main_base
+            elif view.backing == "dedicated":
+                backing, offset = "routed", cursor
+                cursor += view.numel
+            elif view.backing == "projected":
+                backing, offset = "routed", view.offset
+            else:
+                backing, offset = "routed", main_base + view.offset
+        elif view.backing == "dedicated":
+            if view.role == CONTEXT_PROJECTED_ROLE:
+                backing, offset = "projected", 0
+            elif view.role == CONTEXT_MAIN_ROLE:
+                backing, offset = "main", 0
+            else:
+                backing, offset = "dedicated", 0
+        else:
+            backing, offset = view.backing, view.offset
+        targets.append(ContextScratchMaterialization(view.role, backing, offset))
+    if routed and cursor != plan.unique_elements:
+        raise ValueError(
+            f"routed context scratch materialization spans {cursor} elements, "
+            f"expected unique_elements={plan.unique_elements}"
+        )
+    return tuple(targets)
 
 
 def preseed_context_scratch_declarations(

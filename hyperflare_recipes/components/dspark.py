@@ -18,7 +18,6 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 from .compressed_mla import PreparedCompressedCacheWriter
-from .dspark_context_layout import context_scratch_layout
 from .dspark_scratch_layout import (
     CONTEXT_KV_ROLE,
     CONTEXT_LOCAL_PROJECTED_ROLE,
@@ -26,6 +25,7 @@ from .dspark_scratch_layout import (
     CONTEXT_NORMALIZED_ROLE,
     CONTEXT_PROJECTED_ROLE,
     CONTEXT_SLOTS_ROLE,
+    context_scratch_materialization_targets,
     plan_context_scratch,
 )
 from .embedding import PreparedEmbedding
@@ -308,8 +308,108 @@ def _dspark_context_live_gating_eligible(
 
 
 def _dspark_context_benchmark_live_rows(tokens: int) -> int:
-    """Benchmark live-row representative clamped to the context graph capacity."""
-    return min(int(tokens), max(128, (int(tokens) * 2) // 3))
+    """Benchmark live-row representative at two-thirds of the context graph capacity."""
+    return min(int(tokens), max(1, (int(tokens) * 2) // 3))
+
+
+_DSPARK_CONTEXT_SLOTS_BLOCK = 256
+
+
+def _can_fuse_dspark_context_slots(
+    positions,
+    requests,
+    starts,
+    counts,
+    state_rows,
+) -> bool:
+    """Return whether DSpark context KV slot computation fits the fused Triton kernel."""
+    tensors = (positions, requests, starts, counts, state_rows)
+    if not all(isinstance(t, torch.Tensor) and t.is_cuda and t.ndim == 1 for t in tensors):
+        return False
+    device = positions.device
+    if any(t.device != device for t in tensors[1:]):
+        return False
+    if any(not (t.is_contiguous() and (t.shape[0] <= 1 or t.stride(0) == 1)) for t in tensors):
+        return False
+    int_dtypes = (torch.int32, torch.int64)
+    if any(t.dtype not in int_dtypes for t in (positions, requests, starts, counts)):
+        return False
+    if state_rows.dtype != torch.int64:
+        return False
+    n_tokens = positions.shape[0]
+    n_requests = starts.shape[0]
+    return bool(
+        n_tokens > 0
+        and requests.shape[0] == n_tokens
+        and n_requests > 0
+        and counts.shape[0] == n_requests
+        and state_rows.shape[0] == n_requests
+    )
+
+
+@triton.jit(do_not_specialize=("n_tokens", "n_requests"))
+def _dspark_context_slots_kernel(
+    Positions,
+    Requests,
+    Starts,
+    Counts,
+    StateRows,
+    SlotsOut,
+    n_tokens,
+    n_requests,
+    BLOCK: tl.constexpr = _DSPARK_CONTEXT_SLOTS_BLOCK,
+    USE_PDL: tl.constexpr = False,
+):
+    """Fuse DSpark context KV ring-buffer slot computation into one PDL-aware kernel."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    t = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    n_tok_i64 = tl.full((), 0, tl.int64) + n_tokens
+    n_req_i64 = tl.full((), 0, tl.int64) + n_requests
+    in_t = t < n_tok_i64
+    pos = tl.load(Positions + t, mask=in_t, other=-1).to(tl.int64)
+    in_live_pos = in_t & (pos >= 0)
+    raw_req = tl.load(Requests + t, mask=in_live_pos, other=0).to(tl.int64)
+    req = tl.where(raw_req < 0, raw_req + n_req_i64, raw_req)
+    req = tl.minimum(tl.maximum(req, 0), n_req_i64 - 1)
+    start = tl.load(Starts + req, mask=in_live_pos, other=0).to(tl.int64)
+    count = tl.load(Counts + req, mask=in_live_pos, other=0).to(tl.int64)
+    state_row = tl.load(StateRows + req, mask=in_live_pos, other=0).to(tl.int64)
+    offset = pos - start
+    min_offset = tl.maximum(count - 128, 0)
+    live = in_live_pos & (offset < count) & (offset >= min_offset)
+    slot = state_row * 128 + (pos & 127)
+    out = tl.where(live, slot, tl.full((), -1, tl.int64))
+    tl.store(SlotsOut + t, out, mask=in_t)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _compute_dspark_context_slots(positions, requests, starts, counts, state_rows):
+    """Compute per-token accepted draft-KV ring slots, using one Triton kernel on CUDA."""
+    if _can_fuse_dspark_context_slots(positions, requests, starts, counts, state_rows):
+        n_tokens = int(positions.shape[0])
+        n_requests = int(starts.shape[0])
+        slots = torch.empty((n_tokens,), dtype=torch.int64, device=positions.device)
+        grid = (triton.cdiv(n_tokens, _DSPARK_CONTEXT_SLOTS_BLOCK),)
+        torch.library.wrap_triton(_dspark_context_slots_kernel)[grid](
+            positions,
+            requests,
+            starts,
+            counts,
+            state_rows,
+            slots,
+            n_tokens,
+            n_requests,
+            BLOCK=_DSPARK_CONTEXT_SLOTS_BLOCK,
+            num_warps=2,
+            **_pdl_kwargs(positions.device),
+        )
+        return slots
+    offset = positions - starts[requests]
+    count = counts[requests]
+    live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
+    return torch.where(live, state_rows[requests] * 128 + positions % 128, -1)
 
 
 @triton.jit
@@ -599,49 +699,60 @@ class PreparedContext:
             return torch.empty(shape, dtype=dtype, device=device)
 
         local_hidden_arg = local_hidden if sharded_main else None
-        layout = context_scratch_layout(
-            tokens, hidden, len(weights.draft.layers), local_hidden=local_hidden_arg
-        )
-        routed_scratch = _routed_context_scratch(
-            examples, device, layout.total_elements
-        )
-
-        def context_view(span, shape):
-            return routed_scratch[span.offset : span.offset + span.elements].view(shape)
-
-        # Fallback layout (no routed slab, or a geometry that does not fit it):
         # kv and normalized reuse the dead projected suffix, and output-sharded
-        # local_projected reuses main after the gather has consumed it.
+        # local_projected reuses main after the gather has consumed it.  A
+        # routed slab is reused only when it holds this packed (unique) span,
+        # not the conservative disjoint layout from context_scratch_layout.
         context_plan = plan_context_scratch(
             tokens, hidden, 512 * len(weights.draft.layers),
             local_hidden=local_hidden_arg,
         )
+        routed_scratch = _routed_context_scratch(
+            examples, device, context_plan.unique_elements
+        )
+        materialization = {
+            target.role: target
+            for target in context_scratch_materialization_targets(
+                context_plan, routed=routed_scratch is not None
+            )
+        }
         if routed_scratch is None:
-            projected = alloc(CONTEXT_PROJECTED_ROLE, context_plan.view(CONTEXT_PROJECTED_ROLE).shape, torch.bfloat16)
-            main = alloc(CONTEXT_MAIN_ROLE, context_plan.view(CONTEXT_MAIN_ROLE).shape, torch.bfloat16)
-            backend_tensors = {"projected": projected, "main": main}
-
-            def materialize(role):
-                view = context_plan.view(role)
-                if view.backing == "dedicated":
-                    return alloc(view.role, view.shape, torch.bfloat16)
-                backing = backend_tensors[view.backing]
-                return backing.view(-1)[view.offset:view.offset + view.numel].view(view.shape)
-
-            kv = materialize(CONTEXT_KV_ROLE)
-            normalized = materialize(CONTEXT_NORMALIZED_ROLE)
-            local_projected = (
-                materialize(CONTEXT_LOCAL_PROJECTED_ROLE) if sharded_main else None
-            )
+            backings = {
+                "projected": alloc(
+                    CONTEXT_PROJECTED_ROLE,
+                    context_plan.view(CONTEXT_PROJECTED_ROLE).shape,
+                    torch.bfloat16,
+                ),
+                "main": alloc(
+                    CONTEXT_MAIN_ROLE,
+                    context_plan.view(CONTEXT_MAIN_ROLE).shape,
+                    torch.bfloat16,
+                ),
+            }
         else:
-            projected = context_view(layout.projected, (tokens, hidden))
-            main = context_view(layout.main, (tokens, hidden))
-            kv = context_view(layout.kv, (tokens, 512 * len(weights.draft.layers)))
-            normalized = context_view(layout.normalized, (tokens, 512))
-            local_projected = (
-                context_view(layout.local_projected, (tokens, local_hidden))
-                if sharded_main else None
-            )
+            backings = {}
+
+        def materialize(role):
+            view = context_plan.view(role)
+            target = materialization[role]
+            if target.backing == "dedicated":
+                return alloc(view.role, view.shape, torch.bfloat16)
+            if target.backing == "routed":
+                return routed_scratch[
+                    target.offset:target.offset + view.numel
+                ].view(view.shape)
+            backing = backings[target.backing].view(-1)
+            return backing[
+                target.offset:target.offset + view.numel
+            ].view(view.shape)
+
+        projected = materialize(CONTEXT_PROJECTED_ROLE)
+        main = materialize(CONTEXT_MAIN_ROLE)
+        kv = materialize(CONTEXT_KV_ROLE)
+        normalized = materialize(CONTEXT_NORMALIZED_ROLE)
+        local_projected = (
+            materialize(CONTEXT_LOCAL_PROJECTED_ROLE) if sharded_main else None
+        )
         slots = (
             alloc(CONTEXT_SLOTS_ROLE, (tokens,), torch.int64).fill_(-1)
             if examples is not None
@@ -921,10 +1032,7 @@ class PreparedContext:
             _join_dspark_main_proj(*join_args)
         m = metadata
         positions = m.positions
-        offset = positions - m.starts[m.requests]
-        count = counts[m.requests]
-        live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
-        slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+        slots = _compute_dspark_context_slots(positions, m.requests, m.starts, counts, m.state_rows)
         projected = self.gather(local_projected)
         normed = self.norm(projected)
         del projected
@@ -962,10 +1070,7 @@ class PreparedContext:
             )
         m = metadata
         positions = m.positions
-        offset = positions - m.starts[m.requests]
-        count = counts[m.requests]
-        live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
-        slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+        slots = _compute_dspark_context_slots(positions, m.requests, m.starts, counts, m.state_rows)
         for index, (_, writer) in enumerate(self.stages):
             writer(normalized_all[index], slots)
 
@@ -1003,10 +1108,7 @@ class PreparedContext:
                 positions = torch.where(live, positions, -1)
         else:
             positions = m.positions
-            offset = positions - m.starts[m.requests]
-            count = counts[m.requests]
-            live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
-            slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+            slots = _compute_dspark_context_slots(positions, m.requests, m.starts, counts, m.state_rows)
         live_counts = getattr(m, "live_counts", None)
         live_tokens = live_counts[:1] if (live_counts is not None and not self.compact) else None
         main_live = (
@@ -1074,15 +1176,23 @@ class PreparedMarkov:
         if columns != expected_columns:
             raise ValueError("Markov head vocabulary partition must match its gather runtime")
         local = alloc("scratch.local_logits", (rows, columns), torch.float32)
-        projected = (
-            local
-            if isinstance(head, (torch.Tensor, RowScaledFP8MarkovWeight))
-            else (
-                alloc("dspark.markov.projected", (rows, columns), torch.bfloat16)
-                if examples is not None
-                else torch.empty((rows, columns), dtype=torch.bfloat16, device=device)
+        if isinstance(head, (torch.Tensor, RowScaledFP8MarkovWeight)):
+            projected = local
+        elif examples is not None:
+            from .dspark_markov_scratch import alias_markov_projected_declaration
+
+            hidden_template = (
+                examples.get(("scratch.hidden", torch.bfloat16, device))
+                if hasattr(examples, "get") else None
             )
-        )
+            projected = alias_markov_projected_declaration(
+                examples, shape=(rows, columns), dtype=torch.bfloat16, device=device,
+                disjoint_from=(embedding, hidden_template),
+            )
+            if projected is None:
+                projected = alloc("dspark.markov.projected", (rows, columns), torch.bfloat16)
+        else:
+            projected = torch.empty((rows, columns), dtype=torch.bfloat16, device=device)
         logits = local if runtime is None else alloc("scratch.logits", (rows, 129280), torch.float32)
         self.embed = PreparedEmbedding(
             weights.draft.markov_embedding, tokens, embedding, session=session, name=name + ".embed"

@@ -349,7 +349,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `scripts/deepseek41_shadow_presets.py`):** Pure-stdlib canonical per-layer
   shadow budgets for the 40 DeepSeek V4.1 MoE layers: `k2`, `k4`, `k6`, and `k8`
   average `K=2/4/6/8` slots per layer (80/160/240/320 total slots). `k2` is the
-  measured elastic allocation from the v0.4.0 pre-release
+  measured elastic allocation from the v0.4.0 reference export
   `ep-shadow-auto-2661/health-post-c128.json` receipt, with zero slots on cold
   layers L30, L31, L33, L35, L38, and L39; `k4`/`k6`/`k8` preserve those zero
   layers and apportion slots proportionally from the same measured vector under
@@ -364,7 +364,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   back to header inference. Preset and budget-only exports emit
   `ep_shadow_selection="router_correction_bias"` with the digest as budget or
   file provenance rather than profile-selection identity; Ember admits that
-  combination only with `Ember PR #45` (`a1209d29`), which is a required boot
+  combination only with the matching Ember boot-attester support (`a1209d29`), which is a required boot
   prerequisite, while bare Ember `main` requires selection `"profile"` for any
   digest. A profile file emits selection `"profile"`. CPU contract tests cover
   preset validation, recipe

@@ -29,7 +29,9 @@ _scratch_lifetime = _load_scratch_lifetime()
 INTERLEAVED_KV_PAGE_BYTES = _scratch_lifetime.INTERLEAVED_KV_PAGE_BYTES
 LIFETIME_SLAB_GROUPS = _scratch_lifetime.LIFETIME_SLAB_GROUPS
 alias_scratch_lifetime_slabs = _scratch_lifetime.alias_scratch_lifetime_slabs
+alias_decoder_hidden_declaration = _scratch_lifetime.alias_decoder_hidden_declaration
 kv_page_equivalents = _scratch_lifetime.kv_page_equivalents
+plan_decoder_hidden_declaration = _scratch_lifetime.plan_decoder_hidden_declaration
 plan_scratch_lifetime = _scratch_lifetime.plan_scratch_lifetime
 
 
@@ -52,6 +54,17 @@ class _FakeTensor:
 
     def data_ptr(self):
         return 1000 + self._identity
+
+    def __getitem__(self, key):
+        assert isinstance(key, slice) and key.step in (None, 1)
+        start = 0 if key.start is None else key.start
+        stop = self.shape[0] if key.stop is None else min(key.stop, self.shape[0])
+        return _FakeTensor(
+            self._identity,
+            shape=(stop - start, *self.shape[1:]),
+            dtype=self.dtype,
+            device=self.device,
+        )
 
     def __repr__(self):
         return f"_FakeTensor({self._identity})"
@@ -107,6 +120,191 @@ class TestScratchLifetimePlan(unittest.TestCase):
             kv_page_equivalents(-1)
         with self.assertRaises(ValueError):
             kv_page_equivalents(1, page_bytes=0)
+
+
+class TestDecoderHiddenDeclarationAlias(unittest.TestCase):
+    def test_v040_exact_hidden_alias_bytes_and_fallback(self):
+        wide_draft = plan_decoder_hidden_declaration(1792, 1792)
+        self.assertTrue(wide_draft.aliased)
+        self.assertEqual(wide_draft.role_bytes, 18_350_080)  # 17.50 MiB
+        self.assertEqual(wide_draft.saved_bytes, 18_350_080)
+        self.assertEqual(wide_draft.kv_page_equivalents(), 161)
+
+        narrow = plan_decoder_hidden_declaration(512, 512)
+        self.assertTrue(narrow.aliased)
+        self.assertEqual(narrow.role_bytes, 5_242_880)  # 5.00 MiB
+        self.assertEqual(narrow.kv_page_equivalents(), 46)
+
+        prefill = plan_decoder_hidden_declaration(4096, 16)
+        self.assertTrue(prefill.aliased)
+        self.assertEqual(prefill.saved_bytes, 163_840)  # 160 KiB
+        self.assertEqual(plan_decoder_hidden_declaration(4096, 1).saved_bytes, 10_240)
+
+        packed_verify = plan_decoder_hidden_declaration(1536, 4096)
+        self.assertFalse(packed_verify.aliased)
+        self.assertEqual(packed_verify.role_bytes, 41_943_040)  # 40 MiB
+        self.assertEqual(packed_verify.saved_bytes, 0)
+        self.assertEqual(packed_verify.kv_page_equivalents(), 0)
+
+        empty = plan_decoder_hidden_declaration(2048, 0)
+        self.assertTrue(empty.aliased)
+        self.assertEqual((empty.role_bytes, empty.saved_bytes), (0, 0))
+
+        for bad in (0, -1, True, 1.5, "4096"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    plan_decoder_hidden_declaration(bad, 1)
+        for bad in (-1, True, 1.5, "4096"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    plan_decoder_hidden_declaration(4, bad)
+        with self.assertRaises(ValueError):
+            plan_decoder_hidden_declaration(4, 1, hidden_size=0)
+        with self.assertRaises(ValueError):
+            plan_decoder_hidden_declaration(4, 1, dtype_itemsize=0)
+
+    def test_alias_reuses_embedding_and_drops_stale_hidden_key(self):
+        embedding = _FakeTensor(1, shape=(4, 5120))
+        attention_output = _FakeTensor(2, shape=(4, 5120))
+        stale_hidden = _FakeTensor(7, shape=(2, 5120))
+        residual = _FakeTensor(6, shape=(4, 4, 5120))
+        examples = {
+            ("scratch.embedding", "bf16", "cpu"): embedding,
+            ("scratch.attention_output", "bf16", "cpu"): attention_output,
+            ("scratch.hidden", "bf16", "cpu"): stale_hidden,
+            ("scratch.residual", "bf16", "cpu"): residual,
+        }
+        allocations = []
+        hidden = alias_decoder_hidden_declaration(
+            tokens=4,
+            hidden_size=5120,
+            samples=2,
+            examples=examples,
+            embedding=embedding,
+            dtype="bf16",
+            allocate_hidden=lambda: allocations.append(True),
+        )
+        self.assertEqual(allocations, [])
+        self.assertEqual(hidden.shape, (2, 5120))
+        self.assertEqual(hidden.untyped_storage()._cdata, embedding.untyped_storage()._cdata)
+        self.assertNotEqual(hidden.untyped_storage()._cdata, attention_output.untyped_storage()._cdata)
+        self.assertEqual(
+            set(examples),
+            {
+                ("scratch.embedding", "bf16", "cpu"),
+                ("scratch.attention_output", "bf16", "cpu"),
+                ("scratch.residual", "bf16", "cpu"),
+            },
+        )
+
+    def test_alias_falls_back_when_samples_exceed_tokens(self):
+        embedding = _FakeTensor(1, shape=(4, 5120))
+        examples = {("scratch.embedding", "bf16", "cpu"): embedding}
+        fallback = _FakeTensor(9, shape=(8, 5120))
+        hidden = alias_decoder_hidden_declaration(
+            tokens=4,
+            hidden_size=5120,
+            samples=8,
+            examples=examples,
+            embedding=embedding,
+            dtype="bf16",
+            allocate_hidden=lambda: fallback,
+        )
+        self.assertIs(hidden, fallback)
+        self.assertEqual(examples, {("scratch.embedding", "bf16", "cpu"): embedding})
+
+    def test_alias_placeholder_contract_and_fail_closed_checks(self):
+        fallback = _FakeTensor(9, shape=(2, 5120))
+        self.assertIs(
+            alias_decoder_hidden_declaration(
+                tokens=4,
+                hidden_size=5120,
+                samples=2,
+                examples=None,
+                embedding=("placeholder",),
+                dtype="bf16",
+                allocate_hidden=lambda: fallback,
+            ),
+            fallback,
+        )
+        bad = _FakeTensor(2, shape=(4, 5120))
+        for embedding, dtype in ((_FakeTensor(2, shape=(8, 5120)), "bf16"), (bad, "fp32")):
+            with self.assertRaises(ValueError):
+                alias_decoder_hidden_declaration(
+                    tokens=4,
+                    hidden_size=5120,
+                    samples=2,
+                    examples=None,
+                    embedding=embedding,
+                    dtype=dtype,
+                    allocate_hidden=lambda: fallback,
+                )
+        with self.assertRaises(TypeError):
+            alias_decoder_hidden_declaration(
+                tokens=4,
+                hidden_size=5120,
+                samples=2,
+                examples=[],
+                embedding=bad,
+                dtype="bf16",
+                allocate_hidden=lambda: fallback,
+            )
+        with self.assertRaises(TypeError):
+            alias_decoder_hidden_declaration(
+                tokens=4,
+                hidden_size=5120,
+                samples=2,
+                examples=None,
+                embedding=bad,
+                dtype="bf16",
+                allocate_hidden=None,
+            )
+
+    def test_decoder_scratch_allocate_uses_hidden_alias_without_unconditional_alloc(self):
+        tree = ast.parse(DECODER.read_text())
+        scratch_cls = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Scratch"
+        )
+        allocate = next(
+            node
+            for node in scratch_cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "allocate"
+        )
+        calls = [
+            node
+            for node in ast.walk(allocate)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "alias_decoder_hidden_declaration"
+        ]
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(
+            {kw.arg for kw in call.keywords},
+            {
+                "tokens",
+                "hidden_size",
+                "samples",
+                "examples",
+                "embedding",
+                "dtype",
+                "allocate_hidden",
+            },
+        )
+        source = ast.get_source_segment(DECODER.read_text(), call)
+        for protected in ("residual", "engram_residual"):
+            self.assertNotIn(protected, source)
+        self.assertIn('lambda: alloc("scratch.hidden", (samples, 5120))', source)
+        self.assertIn("embedding=embedding", source)
+        # The embedding backing must be established before the hidden alias.
+        embedding_assign = next(
+            node
+            for node in allocate.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Tuple) and any(isinstance(e, ast.Name) and e.id == "embedding" for e in t.elts)
+                    for t in node.targets)
+        )
+        self.assertLess(embedding_assign.lineno, call.lineno)
 
 
 class TestScratchLifetimeAliasing(unittest.TestCase):

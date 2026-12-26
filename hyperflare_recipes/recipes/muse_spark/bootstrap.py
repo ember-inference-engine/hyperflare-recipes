@@ -35,6 +35,7 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .contract import prepare as prepare_contract
+from .state_zero import state_zero_initialized_tensors
 from .decoder import PreparedDecoder, PreparedResume, Scratch
 from .frontend import prepare_frontend, runtime_assets
 from .pool import PAGE_TOKENS, ContinuationPool, continuation_layout, page_bytes
@@ -337,7 +338,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'draft')),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures, max_active=config.max_active,
         session=session, server_config=server_config, memory_report=memory,
-        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *storage_ranges(disposable), *completion.zero_ranges()),
+        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
+            *storage_ranges(disposable),
+            *storage_ranges(state_zero_initialized_tensors(
+                requests, admission, commands, inputs, frame, sequence)),
+            *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage,
             decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, *channels,
             scratch_pool, graph_buffers, private_buffers, target_buffers, context_buffers, speculation),

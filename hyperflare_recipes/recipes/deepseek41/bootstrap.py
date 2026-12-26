@@ -9,6 +9,9 @@ import ctypes
 import hashlib
 import inspect
 import json
+import math
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -47,11 +50,15 @@ from ignition.parameters import (
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
+from .reference_engram_zero import reference_engram_zero_buffers
+from .state_zero_roles import state_zero_initialized_tensors
+from .completion_zero import completion_zero_ranges
 from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
     PrefillVisionInputs, PreparedVisionGeneration, VisionState)
 from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
+from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
@@ -60,6 +67,7 @@ from hyperflare_recipes.components.collectives import (
     create_result_broadcast_runtime,
     ep_all_to_all_supports_alias,
     ep_all_to_all_supports_streaming_bar1,
+    ep_runtime_zero_tensors,
     row_shard_surfaces,
 )
 from ignition.preparation.disposable import storage_ranges
@@ -88,21 +96,26 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.head_exchange import create_head_exchange
+from hyperflare_recipes.components.megamoe_staging_zero import expert_stage_zero_ranges
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from .recipe import DeepSeek41Parameters, EP_MAX_LOCAL_TOKENS, RECIPE
+from .verify_staging import plan_verify_layer_staging
 from .prefill_dma import prefill_dma_wire_mode
 from .plan_owner_audit import check_declaration_release, check_plan_owners, declaration_storages
+from .mla_declaration_preseed import plan_mla_declaration_preseed
 from .dcp_decode import (
     DCP_CANDIDATE_HEAD_DIM,
     DCP_CANDIDATE_HEADS_PER_RANK,
     DcpDecodeContext,
     shifted_attention_sink,
 )
+from .dcp_preseed import plan_dcp_decode_preseed
 from .attention import (
     HIERARCHICAL_INDEXER_QUERY_ROWS,
     INDEXER_QUERY_ROWS,
     PreparedCompressor,
     indexer_query_rows,
+    indexer_query_rows_for_layer,
 )
 from .config import (
     DFly2Config,
@@ -118,10 +131,13 @@ from .config import (
     narrow_catalog_sizing,
     narrow_packed_speculative_shapes,
     narrow_prefill_capacities,
+    row_shard_attention_encoder_layers,
     MAX_ELASTIC_EP_SHADOW_EXPERTS,
     MAX_EP_SHADOW_EXPERTS,
+    ep_shadow_profile_is_budget_only_profile,
     read_ep_shadow_layer_budgets,
     sa_extended_split_packed_shapes as _sa_extended_split_packed_shapes,
+    sa_demand_aligned_split_packed_shapes as _sa_demand_aligned_split_packed_shapes,
     vocabulary_verification_summary_columns,
 )
 from .decoder import (
@@ -133,16 +149,27 @@ from .decoder import (
     _dp_ep_tbo_strip_plan,
     _is_dma_runtime,
     _is_roce_overlap_runtime,
+    _min_roce_overlap_tokens,
+    _roce_split_mhc_max_tokens,
     _suffix_output_scratch,
     decoder_auxiliary_spec,
 )
 from .decoder_prefill import decoder_suffix_capacity
+from .ep_zero_live import ep_helper_zero_live_tensors
 from .prefill_policy import (
     CP_TERMINAL_SUFFIX_TOKENS,
     cp_terminal_prefill_capacities,
     cp_terminal_suffix_gather_rows,
 )
 from .shadow_presets import preset_layer_budgets, preset_profile_sha256
+from .split_mhc_preseed import (
+    SPLIT_LAGGED_MAX_TOKENS,
+    SUPPORTED_HIDDEN_SIZES,
+    plan_split_mhc_declarations,
+    split_mhc_attention_a16_max_tokens,
+    split_mhc_shared_a16_max_tokens,
+    split_mhc_shared_graph_rows,
+)
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import (
@@ -156,18 +183,151 @@ from hyperflare_recipes.components.dspark_scratch_layout import (
     preseed_context_scratch_declarations,
 )
 from .dspark import PreparedDraft
+from .draft_dp_ep_scratch import draft_dp_ep_enabled
 from .engram import LookaheadInputs, Tables
+from .engram_scratch_plan import engram_scratch_needs_gathered_for
+from .engram_zero import main_engram_zero_buffers
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from .weights import ModelWeights, annotate_deepseek41_weights
 from .sm103 import SM103Config, packed_speculative_depth_shapes as _packed_speculative_depth_shapes
+from .speculation_zero_roles import main_speculation_zero_initialized_tensors
+from .verify_window_staging import plan_verify_window_staging
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
+
+
+MAX_BOOTSTRAP_JSON_BYTES = 128 << 20
+MAX_BOOTSTRAP_JSON_DEPTH = 128
+
+
+def _unique_bootstrap_fields(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate JSON field {name}")
+        result[name] = value
+    return result
+
+
+def _reject_bootstrap_constant(token):
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _finite_bootstrap_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {token}")
+    return value
+
+
+def _check_bootstrap_json_depth(text: str, path, label: str) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_BOOTSTRAP_JSON_DEPTH:
+                raise ValueError(f"invalid {label} JSON at {path}: nested too deeply")
+        elif char in "]}":
+            depth -= 1
+
+
+def _bootstrap_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_bootstrap_snapshot(path, *, label: str) -> bytes:
+    try:
+        link_before = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{label} file cannot be read at {path}: {exc}") from exc
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{label} file cannot be read at {path}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{label} file must be a regular file at {path}")
+        if before.st_size > MAX_BOOTSTRAP_JSON_BYTES:
+            raise ValueError(f"{label} file at {path} exceeds 128 MiB")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw_bytes = stream.read(before.st_size + 1)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    identity = _bootstrap_identity(before)
+    if len(raw_bytes) != before.st_size or _bootstrap_identity(after) != identity:
+        raise ValueError(f"{label} file changed while reading at {path}")
+    try:
+        current = os.stat(path)
+        current_link = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{label} file changed while reading at {path}: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode) or _bootstrap_identity(current) != identity:
+        raise ValueError(f"{label} file changed while reading at {path}")
+    if not stat.S_ISLNK(link_before.st_mode):
+        if (
+            not stat.S_ISREG(current_link.st_mode)
+            or _bootstrap_identity(current_link) != identity
+        ):
+            raise ValueError(f"{label} file changed while reading at {path}")
+    else:
+        if (
+            not stat.S_ISLNK(current_link.st_mode)
+            or _bootstrap_identity(current_link) != _bootstrap_identity(link_before)
+        ):
+            raise ValueError(f"{label} file changed while reading at {path}")
+        try:
+            current_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"{label} file changed while reading at {path}: {exc}") from exc
+        if (
+            not stat.S_ISREG(current_final.st_mode)
+            or _bootstrap_identity(current_final) != identity
+        ):
+            raise ValueError(f"{label} file changed while reading at {path}")
+    return raw_bytes
+
+
+def _load_bootstrap_json(path, *, label: str):
+    raw_bytes = _read_bootstrap_snapshot(path, label=label)
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid {label} JSON at {path}: {exc}") from exc
+    _check_bootstrap_json_depth(text, path, label)
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_bootstrap_fields,
+            parse_constant=_reject_bootstrap_constant,
+            parse_float=_finite_bootstrap_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"invalid {label} JSON at {path}: nested too deeply") from exc
+    except ValueError as exc:
+        raise ValueError(f"invalid {label} JSON at {path}: {exc}") from exc
 
 
 def _has_terminal_prefill_op() -> bool:
@@ -510,9 +670,95 @@ def _max_dp_ep_routed_tokens(
 
 def _preseed_scored_candidates(examples, device, *, prefill, decode, narrow, dcp):
     """Declare the largest candidate backing before any graph retains a smaller view."""
+    from hyperflare_recipes.components.mxfp4_indexer import (
+        mxfp4_candidate_buffer_width,
+    )
+
     rows = max(prefill, decode, narrow, dcp)
-    declaration_tensor(examples, "attn.candidates", (rows, 16384), torch.int32, device)
+    declaration_tensor(
+        examples,
+        "attn.candidates",
+        (rows, mxfp4_candidate_buffer_width()),
+        torch.int32,
+        device,
+    )
     declaration_tensor(examples, "attn.candidate_counts", (rows,), torch.int32, device)
+
+
+def _mla_norm_writes_scale_rows() -> bool:
+    """Whether the installed b12x MLA norm still allocates ``mla.query.scale_rows``."""
+    from hyperflare_recipes.components.mla_norm_quant import PreparedMLANormQuant
+
+    return not PreparedMLANormQuant.supports_optional_outputs()
+
+
+def _attention_has_mla_wo_layers(layers) -> bool:
+    """True when any active layer uses pipelined ``mla_wo`` attention rows."""
+    return any(
+        isinstance(getattr(layer, "attention", None), Mapping)
+        and ("compressor" in layer.attention or "index_q" in layer.attention)
+        for layer in layers
+    )
+
+
+def _preseed_mla_declarations(
+    examples,
+    device,
+    *,
+    weights,
+    config,
+    specs,
+    native_dense_activations: bool = False,
+) -> int:
+    """Declare MLA/QKV quantized-seam slabs at the catalog maximum before graph build.
+
+    Mirrors the per-layer ``paired_mxfp8``/``use_norm_quant`` gate in
+    ``PreparedAttention``: skip SM103 devices, non-1e-20 eps, unsupported MLA norm,
+    non-MXFP8 weights, and the <=28-row A16 QKV fast path.  Returns the number of
+    attention layers checked when declarations were written, else 0.
+    """
+    if not specs:
+        return 0
+    from b12x.quantization import mla_norm_mxfp8, mxfp8
+    from hyperflare_recipes.components import sm103_projection
+
+    if sm103_projection.is_sm103(device):
+        return 0
+    if getattr(weights.config, "text", {}).get("rms_norm_eps") != 1e-20:
+        return 0
+    if not mla_norm_mxfp8.is_supported(device):
+        return 0
+    max_rows = specs[0][1][0]
+    if max_rows <= 28 and not native_dense_activations:
+        return 0
+    row_shard_attention = bool(getattr(config, "row_shard_attention", False))
+    row_shard_layers = (
+        frozenset(row_shard_attention_encoder_layers(config))
+        if row_shard_attention else frozenset()
+    )
+    replicated = getattr(weights, "replicated_attention", None) or {}
+    checked = 0
+    for index, layer in enumerate(getattr(weights, "layers", ())):
+        attention = getattr(layer, "attention", None)
+        if not isinstance(attention, Mapping) or "qkv_a" not in attention:
+            continue
+        if index in row_shard_layers:
+            replicated_layer = replicated.get(index) if isinstance(replicated, Mapping) else None
+            q_b = replicated_layer.get("q_b_full") if isinstance(replicated_layer, Mapping) else None
+        else:
+            q_b = attention.get("q_b")
+        if not (
+            isinstance(getattr(attention["qkv_a"], "weight", None), mxfp8.MXFP8Rows)
+            and isinstance(getattr(q_b, "weight", None), mxfp8.MXFP8Rows)
+        ):
+            return 0
+        checked += 1
+    if checked == 0:
+        return 0
+    dtypes = {"float8_e4m3fn": torch.float8_e4m3fn, "uint8": torch.uint8}
+    for role, shape, dtype_name in specs:
+        declaration_tensor(examples, role, shape, dtypes[dtype_name], device)
+    return checked
 
 
 def _preseed_decoder_suffix_examples(
@@ -537,23 +783,30 @@ def _preseed_decoder_suffix_examples(
     packed_encoder_prefill_shapes: tuple[tuple[int, int, int], ...] = (),
     compress_ratios: tuple[int, ...] | None = None,
     has_engram: bool = False,
+    direct_engram_lookup: bool = False,
     max_ep_routed_tokens: int = 0,
     row_shard_attention: bool = False,
     preseed_window_cache: bool = False,
+    dp_ep: bool = False,
+    verify_layer_width: int = 0,
+    verify_layer_bytes: int = 0,
 ) -> tuple[int, int]:
-    """Pre-seed suffix scratch, DMA/CP gather, auxiliary, indexer, compressor, EP, and context declarations.
+    """Pre-seed suffix scratch, DMA/CP gather, auxiliary, indexer, compressor, EP, verify, and context declarations.
 
     `declaration_tensor` only reuses an existing storage when the largest shape is declared
     first. Solo `terminal_prefill` (suffix capacity 128), `packed_prefill_shapes` (wide
     suffix capacities 256, 512, 1024, 2048), and `cp_prefill_catalog` (ascending CP2/CP4
     capacities) are constructed after or in ascending order, so pre-seeding at the exact
-    catalog maximum gives single-slab sharing without changing graph order.
+    catalog maximum gives single-slab sharing without changing graph order. Compact
+    `verify.window_layer_staging` declarations are likewise seeded once at the packed
+    verification catalog maximum because earlier graphs pin their slab in
+    `PreparedAttention.window_cache` until preparation finalizers release examples.
     """
     max_suffix_cap = _max_decoder_suffix_capacity(
         prefill_capacities, packed_prefill_shapes, decoder_start=decoder_start
     )
     if max_suffix_cap > 0:
-        _suffix_output_scratch(examples, max_suffix_cap, output_world, device)
+        _suffix_output_scratch(examples, max_suffix_cap, output_world, device, dp_ep=dp_ep)
         if preseed_boundary_suffix:
             max_boundary_cap = _max_boundary_suffix_capacity(
                 prefill_capacities,
@@ -587,15 +840,16 @@ def _preseed_decoder_suffix_examples(
         if cp_prefill_catalog
         else ()
     )
+    ratios = (1, 2) if compress_ratios is None else tuple(compress_ratios)
+    has_r1 = 1 in ratios
+    has_r2 = 2 in ratios
+    max_cp_half = 0
     if cp_entries:
         max_cp_tokens = max(cap for _, cap in cp_entries)
         max_cp_half = max_cp_tokens // 2
         max_cp_st = max(cap // (2 * cp_ws) for cp_ws, cap in cp_entries)
         max_out_ws, max_out_cap = max(cp_entries, key=lambda item: (item[1], item[0]))
         max_out_st = max_out_cap // (2 * max_out_ws)
-        ratios = (1, 2) if compress_ratios is None else tuple(compress_ratios)
-        has_r1 = 1 in ratios
-        has_r2 = 2 in ratios
         max_kv_factor = 5 if has_r2 else (2 if has_r1 else 1)
         if max_kv_factor > 1 and max_cp_st > 0:
             declaration_tensor(
@@ -609,9 +863,18 @@ def _preseed_decoder_suffix_examples(
                 torch.bfloat16,
                 device,
             )
-        if has_engram and max_cp_tokens > 0:
+        from hyperflare_recipes.components.engram_row_shard_lookup import (
+            cp_engram_lookup_preseed_shape,
+        )
+
+        engram_lookup_shape = cp_engram_lookup_preseed_shape(
+            has_engram=has_engram,
+            max_cp_tokens=max_cp_tokens,
+            direct_row_shard_lookup=direct_engram_lookup,
+        )
+        if engram_lookup_shape is not None:
             declaration_tensor(
-                examples, "cp_ep.engram_lookup", (max_cp_tokens, 6144), torch.bfloat16, device
+                examples, "cp_ep.engram_lookup", engram_lookup_shape, torch.bfloat16, device
             )
         boundary_has_r1 = (
             decoder_start is not None
@@ -662,39 +925,42 @@ def _preseed_decoder_suffix_examples(
                 declaration_tensor(
                     examples, "row_shard.normalized_keys", (max_cp_window_half, 128), torch.bfloat16, device
                 )
-        max_prefill_cap = max(prefill_capacities, default=0)
-        max_non_cp_compressor = max(
-            max_prefill_cap // 2 if row_shard_attention else max_prefill_cap,
-            max((packed for _, _, packed in packed_prefill_shapes), default=0),
-            max((packed for _, _, packed in packed_encoder_prefill_shapes), default=0),
-        )
-        max_compressor_tokens = max(max_non_cp_compressor, max_cp_half)
-        if max_compressor_tokens > 0 and (has_r1 or has_r2):
-            if has_r1:
+    # Compressor roles are shared by every prefill catalog, including non-CP and
+    # narrow catalogs where `cp_entries` is empty.  Pre-seed them outside the CP
+    # gate so ascending/smaller graph construction reuses one max slab.
+    max_prefill_cap = max(prefill_capacities, default=0)
+    max_non_cp_compressor = max(
+        max_prefill_cap // 2 if row_shard_attention else max_prefill_cap,
+        max((packed for _, _, packed in packed_prefill_shapes), default=0),
+        max((packed for _, _, packed in packed_encoder_prefill_shapes), default=0),
+    )
+    max_compressor_tokens = max(max_non_cp_compressor, max_cp_half)
+    if max_compressor_tokens > 0 and (has_r1 or has_r2):
+        if has_r1:
+            declaration_tensor(
+                examples, "compressor.values.r1", (max_compressor_tokens, 512), torch.bfloat16, device
+            )
+        if has_r2:
+            if _uses_fused_compressor_vg():
                 declaration_tensor(
-                    examples, "compressor.values.r1", (max_compressor_tokens, 512), torch.bfloat16, device
+                    examples, "compressor.vg.r2", (max_compressor_tokens, 1024), torch.float32, device
                 )
-            if has_r2:
-                if _uses_fused_compressor_vg():
-                    declaration_tensor(
-                        examples, "compressor.vg.r2", (max_compressor_tokens, 1024), torch.float32, device
-                    )
-                else:
-                    declaration_tensor(
-                        examples, "compressor.values.r2", (max_compressor_tokens, 512), torch.float32, device
-                    )
-                    declaration_tensor(
-                        examples, "compressor.gates", (max_compressor_tokens, 512), torch.float32, device
-                    )
-            declaration_tensor(
-                examples, "compressor.output", (max_compressor_tokens, 512), torch.bfloat16, device
-            )
-            declaration_tensor(
-                examples, "compressor.emitted", (max_compressor_tokens,), torch.bool, device
-            )
-            declaration_tensor(
-                examples, "compressor.slots", (max_compressor_tokens,), torch.int64, device
-            )
+            else:
+                declaration_tensor(
+                    examples, "compressor.values.r2", (max_compressor_tokens, 512), torch.float32, device
+                )
+                declaration_tensor(
+                    examples, "compressor.gates", (max_compressor_tokens, 512), torch.float32, device
+                )
+        declaration_tensor(
+            examples, "compressor.output", (max_compressor_tokens, 512), torch.bfloat16, device
+        )
+        declaration_tensor(
+            examples, "compressor.emitted", (max_compressor_tokens,), torch.bool, device
+        )
+        declaration_tensor(
+            examples, "compressor.slots", (max_compressor_tokens,), torch.int64, device
+        )
 
     if preseed_window_cache:
         window_cache_bytes = max(
@@ -710,6 +976,15 @@ def _preseed_decoder_suffix_examples(
             declaration_tensor(
                 examples, "attention.window_cache", (1, window_cache_bytes), torch.uint8, device
             )
+
+    if verify_layer_bytes > 0 and 0 < verify_layer_width <= 128:
+        declaration_tensor(
+            examples,
+            "verify.window_layer_staging",
+            (1, verify_layer_bytes),
+            torch.uint8,
+            device,
+        )
 
     max_aux_rows = 0
     if draft_config is not None:
@@ -1045,8 +1320,14 @@ class PreparationConfig(BasePreparationConfig):
             (tokens for _, tokens in self.packed_speculative_shapes),
             default=self.speculative_token_capacity or 0,
         )
-        return _sa_extended_split_packed_shapes(
+        sa_shapes = _sa_extended_split_packed_shapes(
             base,
+            split_draft_tokens=self.resolved_split_drafts,
+            sa_extension_depth=self.sa_extension_depth,
+            max_token_capacity=max_cap,
+        )
+        return _sa_demand_aligned_split_packed_shapes(
+            sa_shapes,
             split_draft_tokens=self.resolved_split_drafts,
             sa_extension_depth=self.sa_extension_depth,
             max_token_capacity=max_cap,
@@ -1224,7 +1505,10 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def dp_ep_verify_tbo_min_tokens(self) -> int:
-        return self.parameters.dp_ep_verify_tbo_min_tokens
+        effective = getattr(self.parameters, "effective_dp_ep_verify_tbo_min_tokens", None)
+        if callable(effective):
+            return int(effective(len(self.devices)))
+        return int(self.parameters.dp_ep_verify_tbo_min_tokens)
 
     @property
     def dp_ep_coexec_prefill(self) -> bool:
@@ -1868,6 +2152,56 @@ def _speculative_packed_graph_count(
     return _plan_speculative_packed_schedule(packed_shapes, schedule, split_shapes=split_shapes).graph_count
 
 
+def _speculative_attention_row_catalog(
+    config,
+    speculation,
+    *,
+    packed_shapes: tuple[tuple[int, int], ...],
+    split_shapes: tuple[tuple[int, int], ...] | None,
+) -> tuple[tuple[tuple[int, int], ...], int]:
+    """Return emitted packed target token rows and max draft-decoder token rows.
+
+    ``PreparedParallelDraftRound`` builds target decoders at ``packed_tokens`` and
+    proposal draft decoders at ``batch * block_size`` (``draft_tokens + 1`` for
+    DFly2, else ``draft_tokens``). Raw width-1 target rows are contributed by the
+    caller's ``speculative_shapes``; logical ``verification_samples`` never enters.
+    """
+    if speculation is None or not config.draft_tokens:
+        return (), 0
+    plan = _plan_speculative_packed_schedule(
+        tuple(packed_shapes),
+        config.speculative_schedule,
+        draft_tokens=config.draft_tokens,
+        is_dfly2=config.is_dfly2,
+        split_draft_tokens=config.split_speculative_drafts,
+        split_shapes=None if split_shapes is None else tuple(split_shapes),
+    )
+    emitted = []
+    if plan.emit_fused:
+        emitted.extend(plan.sorted_packed)
+    if plan.emit_split:
+        emitted.extend(plan.split_packed)
+    draft_rows = 0
+    if config.is_dfly2:
+        if config.split_speculative_drafts:
+            for batch in plan.proposal_batches:
+                for depth in plan.proposal_depths_by_batch[batch]:
+                    draft_rows = max(draft_rows, batch * (depth + 1))
+        elif plan.proposal_batches:
+            from ignition.components.capacity import proposal_shapes
+            packed_batches = set(plan.proposal_batches)
+            for batch, depth in proposal_shapes(config.max_active, config.draft_tokens):
+                if batch in packed_batches and (
+                    plan.emit_fused or depth == config.draft_tokens
+                ):
+                    draft_rows = max(draft_rows, batch * (depth + 1))
+    else:
+        for batch in plan.proposal_batches:
+            widest = plan.proposal_depths_by_batch[batch][0]
+            draft_rows = max(draft_rows, batch * (widest + 1))
+    return tuple(sorted(set(emitted))), draft_rows
+
+
 @dataclass
 class _SharedSplitBuffers:
     """Shared host-visible and persistent bridge storage across one or both speculation catalogs."""
@@ -1890,7 +2224,24 @@ class _SharedSplitBuffers:
             resources.append(self.sa_extension_drafts)
         if self.sa_extension_lengths is not None:
             resources.append(self.sa_extension_lengths)
+        if self.prefix_limits is not None:
+            resources.append(self.prefix_limits)
         return resources
+
+    @property
+    def disposable_resources(self) -> list:
+        """Resources whose storage is zero-initialized and safe to exclude from export.
+
+        ``sa_extension_drafts`` is initialized to the persistent ``-1`` sentinel
+        (not zero), so it must remain stored in the exported core and in the
+        resource list even while zero-initialized split storages, masks, limits,
+        and lengths are marked disposable for zero-range export.
+        """
+        return [
+            resource
+            for resource in self.device_resources
+            if resource is not self.sa_extension_drafts
+        ]
 
     @property
     def split_proposal_storage_bytes(self) -> int:
@@ -2249,6 +2600,148 @@ def _split_verify_target_geometry(
     return effective_drafts + 1, 0
 
 
+def _resolve_speculative_packed_plan(
+    config,
+    speculation,
+    packed_speculative_shapes,
+    split_packed_speculative_shapes=None,
+):
+    """Resolve one catalog's packed schedule and SA-extension depth exactly as graph build does."""
+    schedule = getattr(config, "speculative_schedule", "fused")
+    split_draft_tokens = getattr(config, "split_speculative_drafts", 0)
+    split_drafts = config.resolved_split_drafts
+    raw_packed = tuple(packed_speculative_shapes)
+    sa_ext_d = (
+        getattr(config, "sa_extension_depth", 0)
+        if getattr(speculation, "vocabulary_top_k", None) is None
+        else 0
+    )
+    if split_packed_speculative_shapes is not None:
+        split_shapes_override = tuple(split_packed_speculative_shapes)
+    elif sa_ext_d > 0 and schedule in ("split", "both") and raw_packed:
+        sa_shapes = _sa_extended_split_packed_shapes(
+            _split_packed_shapes(raw_packed, split_draft_tokens),
+            split_draft_tokens=split_drafts,
+            sa_extension_depth=sa_ext_d,
+            max_token_capacity=max((tokens for _, tokens in raw_packed), default=0),
+        )
+        split_shapes_override = _sa_demand_aligned_split_packed_shapes(
+            sa_shapes,
+            split_draft_tokens=split_drafts,
+            sa_extension_depth=sa_ext_d,
+            max_token_capacity=max((tokens for _, tokens in raw_packed), default=0),
+        )
+    else:
+        split_shapes_override = None
+    plan = _plan_speculative_packed_schedule(
+        raw_packed,
+        schedule,
+        draft_tokens=config.draft_tokens,
+        is_dfly2=config.is_dfly2,
+        split_draft_tokens=split_draft_tokens,
+        split_shapes=split_shapes_override,
+    )
+    return plan, sa_ext_d
+
+
+def _speculative_verify_target_pairs(
+    config,
+    speculation,
+    packed_speculative_shapes,
+    split_packed_speculative_shapes=None,
+):
+    """Return the exact ``(batch, query_tokens)`` target geometry for verify graphs in one catalog.
+
+    Only fused/split packed target rounds with ``width > 1`` construct a
+    ``mode == "verify"`` decoder and declare ``verify.window_staging``; proposal
+    rounds are proposal-only and dense width-1 rounds decode without staging.
+    """
+    if config.draft_tokens < 1:
+        return ()
+    plan, sa_ext_d = _resolve_speculative_packed_plan(
+        config, speculation, packed_speculative_shapes, split_packed_speculative_shapes
+    )
+    if not plan.sorted_packed:
+        return ()
+    pairs = []
+    if plan.emit_fused:
+        for batch, packed_tokens in plan.sorted_packed:
+            eff_drafts = (
+                config.draft_tokens
+                if config.is_dfly2
+                else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+            )
+            pairs.append((batch, eff_drafts + 1))
+    if plan.emit_split and plan.split_packed:
+        split_drafts = config.resolved_split_drafts
+        logical_width = split_drafts + 1
+        can_reuse_fused = (
+            plan.emit_fused
+            and not getattr(config, "packed_grammar_mask", False)
+            and sa_ext_d == 0
+            and split_drafts == config.draft_tokens
+        )
+        for batch, packed_tokens in plan.split_packed:
+            eff_width, _ = _split_verify_target_geometry(
+                batch,
+                packed_tokens,
+                logical_width=logical_width,
+                split_drafts=split_drafts,
+                sa_extension_depth=sa_ext_d,
+                is_dfly2=config.is_dfly2,
+                can_reuse_fused=can_reuse_fused,
+            )
+            pairs.append((batch, eff_width))
+    return tuple(pairs)
+
+
+def _preseed_verify_window_staging(
+    examples,
+    config,
+    speculation,
+    narrow_speculation,
+    dcp_speculation,
+    *,
+    wide_layers,
+    narrow_layers,
+    device,
+):
+    """Declare one exact-max ``verify.window_staging`` slab for wide/narrow/DCP targets."""
+    catalogs = []
+    if speculation is not None and wide_layers > 0:
+        catalogs.append((
+            speculation,
+            config.packed_speculative_shapes,
+            getattr(config, "wide_split_packed_speculative_shapes", None),
+            wide_layers,
+        ))
+    narrow_width_layers = narrow_layers if narrow_layers > 0 else wide_layers
+    if narrow_speculation is not None:
+        catalogs.append((
+            narrow_speculation,
+            config.narrow_packed_speculative_shapes,
+            getattr(config, "narrow_split_packed_speculative_shapes", None),
+            narrow_width_layers,
+        ))
+    if dcp_speculation is not None:
+        catalogs.append((
+            dcp_speculation,
+            config.cp_sharded_kv_decode_packed_speculative_shapes,
+            getattr(config, "cp_sharded_kv_decode_split_packed_speculative_shapes", None),
+            narrow_width_layers,
+        ))
+    max_bytes = 0
+    for catalog_speculation, packed_shapes, split_shapes, layers in catalogs:
+        pairs = _speculative_verify_target_pairs(
+            config, catalog_speculation, packed_shapes, split_shapes
+        )
+        shape = plan_verify_window_staging(pairs, layers=layers)
+        if shape is not None and shape[1] > max_bytes:
+            max_bytes = shape[1]
+    if max_bytes > 0:
+        declaration_tensor(examples, "verify.window_staging", (1, max_bytes), torch.uint8, device)
+
+
 def _prepare_speculation_catalog(
     config,
     speculation,
@@ -2273,29 +2766,8 @@ def _prepare_speculation_catalog(
     packed_grammar_mask = getattr(config, "packed_grammar_mask", False)
     raw_width1 = config.speculative_shapes if speculative_shapes is None else speculative_shapes
     raw_packed = config.packed_speculative_shapes if packed_speculative_shapes is None else packed_speculative_shapes
-    sa_ext_d = (
-        getattr(config, "sa_extension_depth", 0)
-        if getattr(speculation, "vocabulary_top_k", None) is None
-        else 0
-    )
-    if split_packed_speculative_shapes is not None:
-        split_shapes_override = tuple(split_packed_speculative_shapes)
-    elif sa_ext_d > 0 and schedule in ("split", "both") and raw_packed:
-        split_shapes_override = _sa_extended_split_packed_shapes(
-            _split_packed_shapes(tuple(raw_packed), split_draft_tokens),
-            split_draft_tokens=split_drafts,
-            sa_extension_depth=sa_ext_d,
-            max_token_capacity=max((tokens for _, tokens in raw_packed), default=0),
-        )
-    else:
-        split_shapes_override = None
-    plan = _plan_speculative_packed_schedule(
-        tuple(raw_packed),
-        schedule,
-        draft_tokens=config.draft_tokens,
-        is_dfly2=config.is_dfly2,
-        split_draft_tokens=split_draft_tokens,
-        split_shapes=split_shapes_override,
+    plan, sa_ext_d = _resolve_speculative_packed_plan(
+        config, speculation, raw_packed, split_packed_speculative_shapes
     )
     shared = shared_buffers
     if config.draft_tokens and plan.sorted_packed:
@@ -3019,7 +3491,8 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     target_rows = tuple(sorted(target_row_set))
     draft_rows = tuple(sorted({batch * (width - 1) for batch, width, _ in config.packed_speculative_depth_shapes}))
 
-    identity = hashlib.sha256(json.dumps({"config": json.loads((metadata_path / "config.json").read_text()),
+    identity = hashlib.sha256(json.dumps({"config": _load_bootstrap_json(
+        metadata_path / "config.json", label="bootstrap config"),
         "headers": [s.header_sha256 for s in checkpoint.source.shards], "world_size": 1,
         "contract": "deepseek41.reference-sm103.v2",
         "sm103": config.sm103.to_dict()}, sort_keys=True).encode()).hexdigest()
@@ -3593,15 +4066,41 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             packed_speculative_depth_shapes=config.packed_speculative_depth_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
             packed_speculative_graphs=len(config.packed_speculative_depth_shapes))
-    disposable = [delivery.buffers()]
+    disposable = [reference_engram_zero_buffers(delivery.buffers())]
+    if rng is not None:
+        disposable.extend((rng.generation, rng.target_offset, proposal_generation, proposal_offset))
+    if confidence is not None:
+        disposable.append(buffers["speculative_prefix_limits"])
+    disposable.extend(inputs.zero_initialized_tensors())
+    disposable.extend((frame, sequence))
+    disposable.extend(state_zero_initialized_tensors(requests, admission, commands))
     if vision_state is not None:
         disposable.append(vision_state.arena)
         disposable.extend(vision_inputs.disposable_tensors())
+        disposable.extend(vision_inputs.zero_initialized_tensors())
+        disposable.extend(vision_prefill.zero_initialized_tensors())
+        disposable.extend(vision_state.zero_initialized_tensors())
+    sm103_zero_ranges = tuple(
+        zero_range
+        for resource in sm103_decode_resources
+        if callable(getattr(resource, "zero_ranges", None))
+        for zero_range in resource.zero_ranges()
+    )
     worker_kwargs = {"persistent_workers": (persistent_worker,)} if persistent_worker is not None else {}
+    for resource in sm103_decode_resources:
+        zero_tensors = getattr(resource, "zero_tensors", None)
+        if zero_tensors is not None:
+            disposable.extend(zero_tensors())
     prepared = PreparedModel(rebuild_weights=declare_reference_weights(model),
         device=config.devices[0], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
-        export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
+        export_zero_ranges=(
+            *storage_ranges(disposable),
+            *completion_zero_ranges(completion),
+            *sm103_zero_ranges,
+            *experts.zero_ranges(),
+            *expert_stage_zero_ranges(model.expert_stagers.values()),
+        ),
         export_events=delivery.export_events(),
         embedding_catalog=delivery.resident_catalog(),
         core_data=delivery,
@@ -3797,6 +4296,36 @@ def _cp_sharded_kv_decode_context(
     )
 
 
+def _preseed_dcp_decode_examples(
+    examples,
+    dcp_decode,
+    *,
+    max_indexer_rows: int,
+    device,
+) -> None:
+    """Declare shared DCP decode roles at their catalog-maximum row count."""
+    if dcp_decode is None or max_indexer_rows <= 0:
+        return
+    dtype_map = {
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }
+    for plan in plan_dcp_decode_preseed(
+        max_tokens=dcp_decode.max_tokens,
+        world_size=dcp_decode.world_size,
+        total_heads=dcp_decode.total_heads,
+        head_dim=dcp_decode.head_dim,
+        max_indexer_rows=max_indexer_rows,
+    ):
+        declaration_tensor(
+            examples,
+            plan.role,
+            plan.shape,
+            dtype_map[plan.dtype],
+            device,
+        )
+
+
 def _capture_w4a8_resident_repack(
     layers,
     *,
@@ -3987,7 +4516,7 @@ def _build_tuning_payload(
     interleaved_kv_pages: bool = False,
 ):
     tuning_payload = {
-        "config": json.loads((metadata_path / "config.json").read_text()),
+        "config": _load_bootstrap_json(metadata_path / "config.json", label="bootstrap config"),
         "headers": [s.header_sha256 for s in manifest.shards],
         "world_size": shard.world_size,
         "contract": "deepseek41.graph-inputs.v1",
@@ -4031,7 +4560,9 @@ def _build_tuning_payload(
             shadow_profile = getattr(config, "ep_shadow_profile", None)
             shadow_preset = getattr(config, "ep_shadow_layer_experts", None)
             if shadow_profile is not None:
-                profile_bytes = Path(shadow_profile).expanduser().read_bytes()
+                profile_bytes = _read_bootstrap_snapshot(
+                    Path(shadow_profile).expanduser(), label="ep shadow profile",
+                )
                 tuning_payload["ep_shadow_profile_sha256"] = hashlib.sha256(profile_bytes).hexdigest()
             elif shadow_preset is not None:
                 tuning_payload["ep_shadow_profile_sha256"] = preset_profile_sha256(
@@ -4043,7 +4574,7 @@ def _build_tuning_payload(
             shadow_budgets = _ep_shadow_layer_budgets_for_config(config)
             if shadow_budgets is not None:
                 tuning_payload["ep_shadow_layer_experts"] = list(shadow_budgets)
-            if shadow_profile is None:
+            if shadow_profile is None or ep_shadow_profile_is_budget_only_profile(shadow_profile):
                 tuning_payload["ep_shadow_selection"] = "router_correction_bias"
             if weights is not None:
                 w13_caps = getattr(weights, "ep_shadow_csf_w13_record_capacity", None)
@@ -4192,12 +4723,340 @@ def _finalize_ep_runtimes(*runtimes, device, group):
         if not getattr(r, "is_aliased", False)
     )
     ep_zero_ranges = tuple(
-        z
-        for r in ep_runtimes
-        if hasattr(r, "zero_ranges") and not getattr(r, "is_aliased", False)
-        for z in r.zero_ranges()
+        dict.fromkeys(
+            z
+            for r in ep_runtimes
+            if hasattr(r, "zero_ranges")
+            and (
+                not getattr(r, "is_aliased", False)
+                or getattr(r, "_owned_zero_tensors", None) is not None
+            )
+            for z in r.zero_ranges()
+        )
     )
     return ep_runtimes, close_ep_runtimes, ep_slab_bytes, ep_zero_ranges
+
+
+def _preseed_split_mhc_declarations(
+    examples,
+    device,
+    *,
+    weights,
+    config,
+    modes,
+    speculation,
+    narrow_speculation=None,
+    dcp_speculation=None,
+    narrow_weights=None,
+    narrow_roce: bool = False,
+    dcp_decode_ctx,
+    world_size: int,
+    native_dense_activations: bool = False,
+) -> int:
+    """Declare split mHC MXFP8 slabs at the exact catalog maximum before graph build.
+
+    Enumerates the wide, narrow, and DCP decode/draft/verify graphs that can
+    actually reach ``PreparedLayer.split_mhc`` and keeps only capacities whose
+    weights satisfy the production projection, norm-dtype, device, and A16
+    thresholds.  The six ``split_mhc`` roles are declared once per eligible
+    family at that family's largest real graph capacity (at most 4096 rows), so
+    smaller graphs cannot retain superseded declaration slabs.  Returns the
+    number of roles written, or zero when no catalog graph can consume them.
+    """
+    if not (config.dp_ep and world_size > 1 and config.stream_overlap):
+        return 0
+    hidden_size = weights.config.text["hidden_size"]
+    if (
+        type(hidden_size) is not int
+        or hidden_size <= 0
+        or hidden_size % 128
+        or hidden_size not in SUPPORTED_HIDDEN_SIZES
+    ):
+        return 0
+    from hyperflare_recipes.components import sm103_projection
+
+    sm103 = bool(sm103_projection.is_sm103(device))
+    if sm103:
+        return 0
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.norm.mhc import supports_split_lagged
+    from b12x.quantization import mxfp8
+
+    def is_mxfp8_rows_projection(projection) -> bool:
+        return (
+            isinstance(projection, MXFP8LinearWeight)
+            and isinstance(getattr(projection, "weight", None), mxfp8.MXFP8Rows)
+            and getattr(projection, "padded_in_features", None) == hidden_size
+        )
+
+    norm_support: dict[object, bool] = {}
+
+    def supports_norm_dtype(dtype) -> bool:
+        supported = norm_support.get(dtype)
+        if supported is None:
+            supported = bool(supports_split_lagged(device, 1, hidden_size, dtype))
+            norm_support[dtype] = supported
+        return supported
+
+    def layer_supported(layer) -> bool:
+        residual = getattr(layer, "residual", None)
+        if not isinstance(residual, Mapping):
+            return False
+        attn_norm = residual.get("attn_norm.weight")
+        ffn_norm = residual.get("ffn_norm.weight")
+        if attn_norm is None or ffn_norm is None:
+            return False
+        return supports_norm_dtype(attn_norm.dtype) and supports_norm_dtype(ffn_norm.dtype)
+
+    def family_thresholds(layers):
+        attention_threshold = None
+        shared_threshold = None
+        any_supported = False
+        for layer in layers or ():
+            if not layer_supported(layer):
+                continue
+            any_supported = True
+            attention_weights = getattr(layer, "attention", None)
+            if isinstance(attention_weights, Mapping) and is_mxfp8_rows_projection(
+                attention_weights.get("qkv_a")
+            ):
+                paired_mxfp8 = isinstance(
+                    getattr(attention_weights.get("q_b"), "weight", None), mxfp8.MXFP8Rows
+                )
+                cutoff = split_mhc_attention_a16_max_tokens(
+                    paired_mxfp8=paired_mxfp8,
+                    native_dense_activations=native_dense_activations,
+                )
+                attention_threshold = (
+                    cutoff if attention_threshold is None else min(attention_threshold, cutoff)
+                )
+            shared_weights = getattr(getattr(layer, "experts", None), "shared", None)
+            gate_up = getattr(shared_weights, "gate_up", None)
+            if is_mxfp8_rows_projection(gate_up):
+                cutoff = split_mhc_shared_a16_max_tokens(
+                    out_features=int(gate_up.out_features),
+                    native_dense_activations=native_dense_activations,
+                )
+                shared_threshold = (
+                    cutoff if shared_threshold is None else min(shared_threshold, cutoff)
+                )
+        return attention_threshold, shared_threshold, any_supported
+
+    def draft_layers(owner):
+        draft = getattr(owner, "draft", None)
+        return getattr(draft, "layers", ()) if draft is not None else ()
+
+    no_family = (None, None, False)
+    wide_target = family_thresholds(getattr(weights, "layers", ()))
+    wide_draft = family_thresholds(draft_layers(weights))
+    narrow_target = (
+        family_thresholds(getattr(narrow_weights, "layers", ()))
+        if narrow_weights is not None
+        else no_family
+    )
+    narrow_draft = (
+        family_thresholds(draft_layers(narrow_weights))
+        if narrow_weights is not None
+        else no_family
+    )
+    split_lagged_supported = any(
+        group[2] for group in (wide_target, wide_draft, narrow_target, narrow_draft)
+    )
+    attention_capacities: set[int] = set()
+    shared_capacities: set[int] = set()
+    roce_cap = _roce_split_mhc_max_tokens() if narrow_roce else None
+    wide_target_ep_cap = int(config.ep_slab_max_local_tokens)
+    wide_draft_ep_cap = (
+        int(draft_ep_max_local_tokens(config.request_capacity, config.draft_tokens))
+        if (
+            config.dp_ep
+            and config.dspark
+            and config.draft_tokens > 0
+            and not config.is_dfly2
+            and world_size > 1
+            and getattr(getattr(weights, "config", None), "draft", None) is not None
+        )
+        else 0
+    )
+
+    def add_graph(
+        group,
+        capacity,
+        *,
+        mode: str,
+        narrow: bool = False,
+        dp_ep_wide: bool = False,
+        ep_cap: int = 0,
+    ) -> None:
+        capacity = int(capacity)
+        if capacity <= 0 or capacity > SPLIT_LAGGED_MAX_TOKENS:
+            return
+        if narrow and roce_cap is not None and capacity > roce_cap:
+            return
+        attention_threshold, shared_threshold, _ = group
+        if attention_threshold is not None and capacity > attention_threshold:
+            attention_capacities.add(capacity)
+        if shared_threshold is not None:
+            shared_rows = split_mhc_shared_graph_rows(
+                capacity,
+                mode=mode,
+                dp_ep=dp_ep_wide,
+                ep_cap=ep_cap,
+                stream_overlap=config.stream_overlap,
+                dp_ep_prefill_tbo=config.dp_ep_prefill_tbo,
+                dp_ep_verify_tbo=config.dp_ep_verify_tbo,
+                dp_ep_verify_tbo_min_tokens=config.dp_ep_verify_tbo_min_tokens,
+            )
+            if shared_rows is not None and shared_rows > shared_threshold:
+                shared_capacities.add(shared_rows)
+
+    def add_speculation_catalog(
+        spec,
+        *,
+        target,
+        draft,
+        raw_width1,
+        raw_packed,
+        split_shapes,
+        narrow: bool,
+        target_dp_ep: bool,
+        target_ep_cap: int,
+        draft_dp_ep: bool,
+        draft_ep_cap: int,
+    ) -> None:
+        if spec is None:
+            return
+        for batch, _ in raw_width1:
+            add_graph(
+                target,
+                batch,
+                mode="decode",
+                narrow=narrow,
+                dp_ep_wide=target_dp_ep,
+                ep_cap=target_ep_cap,
+            )
+        plan = _plan_speculative_packed_schedule(
+            tuple(raw_packed or ()),
+            config.speculative_schedule,
+            draft_tokens=config.draft_tokens,
+            is_dfly2=config.is_dfly2,
+            split_draft_tokens=config.split_speculative_drafts,
+            split_shapes=split_shapes,
+        )
+        if not (config.draft_tokens and plan.sorted_packed):
+            return
+        block_size = int(getattr(spec, "block_size", max(1, config.draft_tokens)))
+        for batch in plan.proposal_batches:
+            depths = plan.proposal_depths_by_batch.get(batch, ())
+            if any(int(depth) >= 1 for depth in depths):
+                add_graph(
+                    draft,
+                    int(batch) * block_size,
+                    mode="draft",
+                    narrow=narrow,
+                    dp_ep_wide=draft_dp_ep,
+                    ep_cap=draft_ep_cap,
+                )
+        if plan.emit_fused:
+            for _, packed_tokens in plan.sorted_packed:
+                add_graph(
+                    target,
+                    packed_tokens,
+                    mode="verify",
+                    narrow=narrow,
+                    dp_ep_wide=target_dp_ep,
+                    ep_cap=target_ep_cap,
+                )
+        if plan.emit_split and plan.split_packed:
+            for _, packed_tokens in plan.split_packed:
+                add_graph(
+                    target,
+                    packed_tokens,
+                    mode="verify",
+                    narrow=narrow,
+                    dp_ep_wide=target_dp_ep,
+                    ep_cap=target_ep_cap,
+                )
+
+    if False in modes:
+        for capacity in config.batch_capacities:
+            add_graph(
+                wide_target,
+                capacity,
+                mode="decode",
+                dp_ep_wide=True,
+                ep_cap=wide_target_ep_cap,
+            )
+    add_speculation_catalog(
+        speculation,
+        target=wide_target,
+        draft=wide_draft,
+        raw_width1=config.speculative_shapes if speculation is not None else (),
+        raw_packed=config.packed_speculative_shapes if speculation is not None else (),
+        split_shapes=getattr(config, "wide_split_packed_speculative_shapes", None),
+        narrow=False,
+        target_dp_ep=True,
+        target_ep_cap=wide_target_ep_cap,
+        draft_dp_ep=bool(wide_draft_ep_cap > 0),
+        draft_ep_cap=wide_draft_ep_cap,
+    )
+    add_speculation_catalog(
+        narrow_speculation,
+        target=narrow_target,
+        draft=narrow_draft,
+        raw_width1=(
+            config.narrow_speculative_shapes if narrow_speculation is not None else ()
+        ),
+        raw_packed=(
+            config.narrow_packed_speculative_shapes if narrow_speculation is not None else ()
+        ),
+        split_shapes=getattr(config, "narrow_split_packed_speculative_shapes", None),
+        narrow=True,
+        target_dp_ep=False,
+        target_ep_cap=0,
+        draft_dp_ep=False,
+        draft_ep_cap=0,
+    )
+    if dcp_decode_ctx is not None and False in modes:
+        for capacity in config.cp_sharded_kv_decode_capacities:
+            add_graph(narrow_target, capacity, mode="decode", narrow=True)
+    add_speculation_catalog(
+        dcp_speculation,
+        target=narrow_target,
+        draft=narrow_draft,
+        raw_width1=(
+            config.cp_sharded_kv_decode_speculative_shapes if dcp_speculation is not None else ()
+        ),
+        raw_packed=(
+            config.cp_sharded_kv_decode_packed_speculative_shapes
+            if dcp_speculation is not None
+            else ()
+        ),
+        split_shapes=getattr(config, "cp_sharded_kv_decode_split_packed_speculative_shapes", None),
+        narrow=True,
+        target_dp_ep=False,
+        target_ep_cap=0,
+        draft_dp_ep=False,
+        draft_ep_cap=0,
+    )
+    specs = plan_split_mhc_declarations(
+        attention_token_capacities=tuple(sorted(attention_capacities)),
+        shared_token_capacities=tuple(sorted(shared_capacities)),
+        dp_ep=bool(config.dp_ep),
+        world_size=world_size,
+        stream_overlap=bool(config.stream_overlap),
+        hidden_size=hidden_size,
+        attention_mxfp8=bool(attention_capacities),
+        shared_mxfp8=bool(shared_capacities),
+        sm103=sm103,
+        split_lagged_supported=split_lagged_supported,
+    )
+    if not specs:
+        return 0
+    dtypes = {"float8_e4m3fn": torch.float8_e4m3fn, "uint8": torch.uint8}
+    for role, shape, dtype_name in specs:
+        declaration_tensor(examples, role, shape, dtypes[dtype_name], device)
+    return len(specs)
 
 
 @torch.no_grad()
@@ -4306,7 +5165,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
             dfly_identity = {
-                "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
+                "config": _load_bootstrap_json(
+                    dfly_manifest.metadata_path / "config.json", label="DFly2 bootstrap config",
+                ),
                 "headers": [s.header_sha256 for s in dfly_manifest.shards],
                 "body_quantization": config.draft_body_quantization,
                 "head_quantization": config.draft_head_quantization,
@@ -4331,6 +5192,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 config=dfly_model_cfg,
                 draft=dfly_weights,
                 allocated_bytes=weights.allocated_bytes + dfly_weights.allocated_bytes,
+                scale_scratch=(
+                    *getattr(weights, "scale_scratch", ()),
+                    *getattr(dfly_weights, "scale_scratch", ()),
+                ),
             )
             annotate_deepseek41_weights(
                 weights,
@@ -4471,6 +5336,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if (config.dp_ep and shard.world_size > 1)
             else None
         )
+        # PreparedDecoder/PreparedLayer only enable DP-EP when an EP runtime exists
+        # (and world_size > 1); single-rank exports keep the plain non-DP path.
+        wide_dp_ep = bool(config.dp_ep and ep_collective is not None)
         # Dual-channel TBO allocates an independent second EP runtime with its own IPC slab,
         # epoch ring, and scratch buffers so strip 1 dispatch overlaps routed MoE(0) and strip 0
         # combine overlaps routed MoE(1) without bank-parity or scratch races.
@@ -4601,6 +5469,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 dcp=max(config.cp_sharded_kv_decode_capacities, default=0) if dcp_decode_ctx is not None else 0,
             )
         scratch_world = 1 if config.dp_ep else shard.world_size
+        prefill_runtime_is_dma = bool(
+            _is_dma_runtime(collective)
+            or (prefill_collective is not None and _is_dma_runtime(prefill_collective))
+        )
+        prefill_row_shard_surfaces = bool(
+            (collective is not None and row_shard_surfaces(collective))
+            or (prefill_collective is not None and row_shard_surfaces(prefill_collective))
+        )
+        prefill_engram_needs_gathered = engram_scratch_needs_gathered_for(
+            weights=weights,
+            tables=tables,
+            world=scratch_world,
+            max_tokens=int(config.prefill_chunk_size),
+            runtime_is_dma=prefill_runtime_is_dma,
+            row_shard_prefill=bool(config.row_shard_prefill),
+            row_shard_surfaces=prefill_row_shard_surfaces,
+        )
+        decoder_engram_needs_gathered = engram_scratch_needs_gathered_for(
+            weights=weights,
+            tables=tables,
+            world=scratch_world,
+            max_tokens=int(config.decode_tokens),
+            runtime_is_dma=_is_dma_runtime(collective),
+            row_shard_prefill=False,
+            row_shard_surfaces=False,
+        )
         private_dp_ep_logits = bool(config.dp_ep and shard.world_size > 1 and not use_vp_sampling)
         decoder_local_logits_rows = (
             min(verification_samples, config.decode_tokens) if private_dp_ep_logits else None
@@ -4617,9 +5511,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             ),
             full_logits_rows=0 if private_dp_ep_logits else None,
             examples=scratch_examples,
+            dp_ep=wide_dp_ep,
+            engram_needs_gathered=prefill_engram_needs_gathered,
         )
         scored_storage = (Scratch.allocate(config.prefill_chunk_size, 1, scratch_world, device,
-            candidate_tokens=config.prefill_chunk_size, examples=scratch_examples)
+            candidate_tokens=config.prefill_chunk_size, examples=scratch_examples,
+            dp_ep=wide_dp_ep, engram_needs_gathered=prefill_engram_needs_gathered)
             if config.prompt_logprobs else None)
         decoder_storage = Scratch.allocate(
             config.decode_tokens,
@@ -4629,6 +5526,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             local_logits_rows=decoder_local_logits_rows,
             full_logits_rows=0 if private_dp_ep_logits else None,
             examples=scratch_examples,
+            dp_ep=wide_dp_ep,
+            engram_needs_gathered=decoder_engram_needs_gathered,
         )
         if private_dp_ep_logits and config.is_dfly2:
             # DFly2 sparse verification expands physical rows via sample_indices into a disjoint
@@ -4755,21 +5654,58 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 decoder_start=weights.config.decoder_start,
                 candidate_source_layer_id=weights.config.text["candidate_source_layer_id"],
             )
+            narrow_prefill_engram_needs_gathered = engram_scratch_needs_gathered_for(
+                weights=narrow_weights,
+                tables=narrow_tables,
+                world=shard.world_size,
+                max_tokens=int(config.prefill_chunk_size),
+                runtime_is_dma=bool(
+                    _is_dma_runtime(narrow_collectives.prefill)
+                    or _is_dma_runtime(narrow_collectives.collective)
+                ),
+                row_shard_prefill=False,
+                row_shard_surfaces=False,
+            )
+            narrow_decoder_engram_needs_gathered = engram_scratch_needs_gathered_for(
+                weights=narrow_weights,
+                tables=narrow_tables,
+                world=shard.world_size,
+                max_tokens=int(config.narrow_decode_tokens),
+                runtime_is_dma=_is_dma_runtime(narrow_collectives.collective),
+                row_shard_prefill=False,
+                row_shard_surfaces=False,
+            )
             narrow_prefill_storage = Scratch.allocate(
                 config.prefill_chunk_size, max_narrow_prefill_samples, shard.world_size, device,
                 candidate_tokens=narrow_candidate_tokens, examples=scratch_examples,
+                engram_needs_gathered=narrow_prefill_engram_needs_gathered,
             )
             narrow_decoder_storage = Scratch.allocate(
                 config.narrow_decode_tokens, narrow_verification_samples, shard.world_size, device,
                 full_logits_rows=0 if config.narrow_vocabulary_parallel_sampling else None,
                 examples=scratch_examples,
+                engram_needs_gathered=narrow_decoder_engram_needs_gathered,
             )
         dcp_decode_storage = None
         if dcp_decode_ctx is not None and config.cp_sharded_kv_decode_capacities:
             dcp_max_cap = max(config.cp_sharded_kv_decode_capacities)
+            dcp_engram_needs_gathered = (
+                engram_scratch_needs_gathered_for(
+                    weights=narrow_weights,
+                    tables=narrow_tables,
+                    world=shard.world_size,
+                    max_tokens=int(dcp_max_cap),
+                    runtime_is_dma=_is_dma_runtime(narrow_collectives.collective),
+                    row_shard_prefill=False,
+                    row_shard_surfaces=False,
+                )
+                if narrow_weights is not None and narrow_tables is not None
+                else True
+            )
             dcp_decode_storage = Scratch.allocate(
                 dcp_max_cap, dcp_max_cap, shard.world_size, device,
                 examples=scratch_examples,
+                engram_needs_gathered=dcp_engram_needs_gathered,
             )
         vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = feature_pool = None
         if weights.vision is not None and config.image_concurrency > 0:
@@ -4880,9 +5816,30 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         speculation = None
         narrow_speculation = None
         dcp_speculation = None
+        speculation_rng = speculation_generation = speculation_offset = None
         if config.dspark:
             from hyperflare_recipes.components.dspark import DSparkForwards, SpeculativePreparation
+            from hyperflare_recipes.components.speculation import SpeculativeRngState
 
+            # Wide DP-EP DSpark draft layers run PreparedLayer(dp_ep=True): no layer
+            # reads scratch.routed/scratch.mlp_partial. Narrow/DCP (ep_local_only),
+            # DFly2, and non-DP draft graphs keep the default separate declarations.
+            wide_draft_dp_ep = draft_dp_ep_enabled(
+                config_dp_ep=config.dp_ep,
+                is_dfly2=config.is_dfly2,
+                draft_ep_runtime_present=draft_ep_collective is not None,
+                world_size=shard.world_size,
+            )
+            # Allocate the shared speculative stream state here (zero-initialized) and
+            # pass it into wide/narrow/DCP catalogs so the prepared snapshot can mark
+            # these four int64[slots] buffers as disposable zero ranges.
+            speculation_rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
+            speculation_generation = torch.zeros(
+                requests.capacity, dtype=torch.int64, device=device
+            )
+            speculation_offset = torch.zeros(
+                requests.capacity, dtype=torch.int64, device=device
+            )
             alias_draft_logits = bool(
                 not config.is_dfly2
                 and config.speculative_schedule == "split"
@@ -4891,6 +5848,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             speculation = SpeculativePreparation(weights, tables, pool, requests, inputs, decoder_storage,
                 draft_tokens=config.draft_tokens,
                 alias_draft_logits=alias_draft_logits,
+                rng=speculation_rng,
+                generation=speculation_generation,
+                offset=speculation_offset,
                 completion=completion, frame=frame, sequence=sequence,
                 session=session, workspace=arena,
                 runtime=collective, vocabulary_runtime=vocabulary_collective,
@@ -4917,6 +5877,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 draft_scratch_kwargs={
                     "candidate_tokens": 1,
                     **({"full_logits_rows": 0} if (use_vp_sampling or (collective is None and weights.shard.world_size > 1)) else {}),
+                    **({"dp_ep": True} if wide_draft_dp_ep else {}),
                 })
             if config.dp_ep_narrow_enabled:
                 narrow_speculation = SpeculativePreparation(
@@ -5014,6 +5975,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     del manifest
     modes = serving_modes(config.dspark, config.mtp_only)
+    if dcp_decode_ctx is not None and (dcp_speculation is not None or False in modes):
+        ratio_layers = weights.config.text.get("compress_ratios")
+        layer_count = len(weights.layers)
+        if not ratio_layers:
+            ratio_layers = (1,) * layer_count
+        candidate_source = int(weights.config.text["candidate_source_layer_id"])
+        max_indexer_rows = max(
+            (
+                indexer_query_rows_for_layer(layer, candidate_source)
+                for layer in range(min(layer_count, len(ratio_layers)))
+                if ratio_layers[layer] > 0
+            ),
+            default=0,
+        )
+        _preseed_dcp_decode_examples(
+            examples,
+            dcp_decode_ctx,
+            max_indexer_rows=max_indexer_rows,
+            device=device,
+        )
     if config.packed_prefill_shapes and not has_terminal_op:
         raise ValueError(
             "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
@@ -5164,6 +6145,74 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if (config.dp_ep and ep_collective is not None)
             else 0
         )
+        from hyperflare_recipes.components.engram_row_shard_lookup import (
+            can_use_direct_row_shard_lookup,
+        )
+
+        engram_layers = tuple(getattr(getattr(tables, "geometry", None), "layer_ids", ()))
+        cp_direct_engram_lookup = bool(
+            engram_layers
+            and cp_prefill_catalog
+            and max_cp_prefill_tokens > 0
+            and tables.shard.world_size == 1
+            and config.dp_ep_cp_prefill
+            and all(
+                can_use_direct_row_shard_lookup(
+                    tables.inputs[layer],
+                    tokens=max_cp_prefill_tokens,
+                    geometry=tables.geometry,
+                    layer=layer,
+                    device=device,
+                )
+                for layer in engram_layers
+            )
+        )
+        # Wide, narrow, and DCP decoder/speculation factories all allocate from the
+        # shared `examples` mapping (`narrow_examples = examples` below), and every
+        # compact verify graph declares the same `verify.window_layer_staging` role
+        # key.  Pre-seed that one shared map's exact catalog maximum across all three
+        # schedules before any graph is built.
+        verify_layer_fused_shapes = (
+            *(config.packed_speculative_shapes if speculation is not None and config.draft_tokens else ()),
+            *(config.narrow_packed_speculative_shapes if narrow_speculation is not None and config.draft_tokens else ()),
+            *(config.cp_sharded_kv_decode_packed_speculative_shapes
+              if dcp_speculation is not None and config.draft_tokens else ()),
+        )
+        verify_layer_split_shapes = (
+            *(config.wide_split_packed_speculative_shapes if speculation is not None and config.draft_tokens else ()),
+            *(config.narrow_split_packed_speculative_shapes
+              if narrow_speculation is not None and config.draft_tokens else ()),
+            *(config.cp_sharded_kv_decode_split_packed_speculative_shapes
+              if dcp_speculation is not None and config.draft_tokens else ()),
+        )
+        _verify_layer_batch, verify_layer_width, verify_layer_bytes = plan_verify_layer_staging(
+            verify_layer_fused_shapes,
+            verify_layer_split_shapes,
+            draft_tokens=config.draft_tokens,
+            is_dfly2=config.is_dfly2,
+            split_drafts=config.resolved_split_drafts,
+            sa_extension_depth=config.sa_extension_depth,
+            schedule=config.speculative_schedule,
+            packed_grammar_mask=config.packed_grammar_mask,
+        ) or (0, 0, 0)
+        _preseed_split_mhc_declarations(
+            examples,
+            device,
+            weights=weights,
+            config=config,
+            modes=modes,
+            speculation=speculation,
+            narrow_speculation=narrow_speculation,
+            dcp_speculation=dcp_speculation,
+            narrow_weights=narrow_weights,
+            narrow_roce=bool(
+                narrow_collectives.collective is not None
+                and collectives._roce(narrow_collectives.collective)
+            ),
+            dcp_decode_ctx=dcp_decode_ctx,
+            world_size=shard.world_size,
+            native_dense_activations=bool(getattr(session, "native_dense_activations", False)),
+        )
         _preseed_decoder_suffix_examples(
             examples,
             prefill_capacities=config.prefill_capacities,
@@ -5190,9 +6239,129 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 getattr(layer, "engram", None) is not None
                 for layer in getattr(weights, "layers", ())
             ),
+            direct_engram_lookup=cp_direct_engram_lookup,
             max_ep_routed_tokens=wide_ep_routed_tokens,
             row_shard_attention=config.row_shard_attention,
             preseed_window_cache=bool(cp_prefill_catalog or config.packed_prefill_shapes or packed_encoder_prefill_catalog),
+            dp_ep=wide_dp_ep,
+            verify_layer_width=verify_layer_width,
+            verify_layer_bytes=verify_layer_bytes,
+        )
+        _preseed_verify_window_staging(
+            examples,
+            config,
+            speculation,
+            narrow_speculation,
+            dcp_speculation,
+            wide_layers=len(getattr(weights, "layers", ())),
+            narrow_layers=len(getattr(narrow_weights, "layers", ())) if narrow_weights is not None else 0,
+            device=device,
+        )
+        wide_packed_speculation, wide_draft_rows = _speculative_attention_row_catalog(
+            config, speculation,
+            packed_shapes=config.packed_speculative_shapes,
+            split_shapes=config.wide_split_packed_speculative_shapes,
+        )
+        narrow_packed_speculation, narrow_draft_rows = _speculative_attention_row_catalog(
+            config,
+            narrow_speculation if config.dp_ep_narrow_enabled else None,
+            packed_shapes=config.narrow_packed_speculative_shapes,
+            split_shapes=config.narrow_split_packed_speculative_shapes,
+        )
+        dcp_packed_speculation, dcp_draft_rows = _speculative_attention_row_catalog(
+            config,
+            dcp_speculation,
+            packed_shapes=config.cp_sharded_kv_decode_packed_speculative_shapes,
+            split_shapes=config.cp_sharded_kv_decode_split_packed_speculative_shapes,
+        )
+        decoder_start = weights.config.decoder_start
+        row_shard_prefill = bool(
+            config.row_shard_prefill
+            and not config.dp_ep
+            and not getattr(config, "ep_local_only", False)
+        )
+        row_shard_attention = bool(row_shard_prefill and config.row_shard_attention)
+        row_shard_runtime = prefill_collective
+        row_shard_surfaces_ok = bool(
+            row_shard_prefill
+            and shard.world_size > 1
+            and row_shard_runtime is not None
+            and row_shard_surfaces(row_shard_runtime)
+        )
+        row_shard_dma = bool(
+            row_shard_surfaces_ok
+            and config.stream_overlap
+            and (_is_dma_runtime(row_shard_runtime) or _is_roce_overlap_runtime(row_shard_runtime))
+        )
+        row_shard_roce = bool(
+            row_shard_surfaces_ok
+            and not _is_dma_runtime(row_shard_runtime)
+        )
+        prefill_pipeline = bool(
+            not config.dp_ep
+            and config.stream_overlap
+            and prefill_collective is not None
+            and not config.tiered_moe_offload.enabled
+            and (
+                _is_dma_runtime(prefill_collective)
+                or (row_shard_prefill and _is_roce_overlap_runtime(prefill_collective))
+            )
+        )
+        pipeline_layers = (
+            weights.layers[:decoder_start]
+            if decoder_start is not None else weights.layers
+        )
+        mla_declaration_specs = plan_mla_declaration_preseed(
+            prefill_capacities=config.prefill_capacities,
+            packed_prefill_shapes=config.packed_prefill_shapes,
+            packed_encoder_prefill_shapes=packed_encoder_prefill_catalog,
+            cp_prefill_catalog=cp_prefill_catalog,
+            cp_terminal_prefill_catalog=cp_terminal_prefill_catalog,
+            coexec_capacities=coexec_capacities,
+            decode_tokens=config.decode_tokens,
+            speculative_shapes=config.speculative_shapes if speculation is not None else (),
+            packed_speculative_shapes=wide_packed_speculation,
+            narrow_prefill_capacities=(
+                config.narrow_prefill_capacities if config.dp_ep_narrow_enabled else ()
+            ),
+            narrow_packed_prefill_shapes=(
+                narrow_packed_prefill_catalog if config.dp_ep_narrow_enabled else ()
+            ),
+            narrow_decode_tokens=config.narrow_decode_tokens if config.dp_ep_narrow_enabled else 0,
+            narrow_speculative_shapes=(
+                config.narrow_speculative_shapes
+                if (config.dp_ep_narrow_enabled and narrow_speculation is not None)
+                else ()
+            ),
+            narrow_packed_speculative_shapes=narrow_packed_speculation,
+            dcp_decode_capacities=(
+                config.cp_sharded_kv_decode_capacities
+                if (dcp_decode_ctx is not None or dcp_speculation is not None)
+                else ()
+            ),
+            dcp_packed_speculative_shapes=dcp_packed_speculation,
+            speculative_draft_rows=wide_draft_rows,
+            narrow_speculative_draft_rows=narrow_draft_rows,
+            dcp_speculative_draft_rows=dcp_draft_rows,
+            row_shard_prefill=row_shard_prefill,
+            row_shard_attention=row_shard_attention,
+            row_shard_dma=row_shard_dma,
+            row_shard_roce=row_shard_roce,
+            world_size=shard.world_size,
+            roce_overlap_min_tokens=_min_roce_overlap_tokens(device),
+            decoder_start=decoder_start,
+            prefill_pipeline=prefill_pipeline,
+            pipeline_full_rows=_attention_has_mla_wo_layers(pipeline_layers),
+            write_scale_rows=_mla_norm_writes_scale_rows(),
+            scoring=scoring is not None,
+        )
+        _preseed_mla_declarations(
+            examples,
+            device,
+            weights=weights,
+            config=config,
+            specs=mla_declaration_specs,
+            native_dense_activations=bool(getattr(session, "native_dense_activations", False)),
         )
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
@@ -5506,7 +6675,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 hidden_size=narrow_weights.config.text["hidden_size"],
                 index_n_heads=narrow_weights.config.text.get("index_n_heads", 0),
                 max_indexer_rows=narrow_indexer_rows,
+                compress_ratios=tuple(narrow_weights.config.text.get("compress_ratios", ())),
+                row_shard_attention=False,
                 preseed_window_cache=bool(narrow_packed_prefill_catalog),
+                dp_ep=False,
+                # `narrow_examples is examples`; the shared
+                # `verify.window_layer_staging` slab was already seeded once by
+                # the wide call above, before any wide or narrow graph was built.
             )
             for capacity in reversed(config.narrow_prefill_capacities):
                 variants = (
@@ -5755,11 +6930,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         arena.release_preparation()
         release_unused()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         check_plan_owners(declarations, (
             (plan.handle, plan.prepared.owners) for plan in session._plans if plan.prepared is not None
         ))
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
         capture_collective = collective if collective is not None else narrow_collectives.collective
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=capture_collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
@@ -5771,6 +6946,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         repack_scratch = None
         repack_needed = None
         repack_resources = ()
+        repack_zero_tensors = ()
         if getattr(tiered, "uses_canonical_w4a8_atoms", False) and not config.tiered_moe_offload.enabled:
             repack_tuning_graphs, repack_tuned_bindings, repack_buffers, repack_scratch = _capture_w4a8_resident_repack(
                 weights.layers,
@@ -5786,6 +6962,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             repack_needed = repack_buffers["w4a8_repack_needed"]
             buffers.update(repack_buffers)
             repack_resources = (*repack_buffers.values(), repack_scratch)
+            # w4a8_repack_needed is initialized to 1 for exported cores by the
+            # shared/w4a8-repack-flag StridedInitializerSpec, so it must stay stored.
+            # Only the zero-initialized runtime ready/status outputs are export-zero
+            # ranges (8 B/rank on this path).
+            repack_zero_tensors = (
+                repack_buffers["w4a8_repack_ready"],
+                repack_buffers["w4a8_repack_status"],
+            )
         tiered_export = tiered.export_kwargs(
             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
             serving_graph_names=tuple(graphs.keys()),
@@ -5971,12 +7155,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 "bfloat16" if getattr(narrow_speculation, "block_scaled_probabilities", False) else "float32"
             )
     split_device_resources = split_buffers.device_resources
-    disposable = [tables.buffers(), *split_device_resources]
+    split_disposable_resources = split_buffers.disposable_resources
+    disposable = [main_engram_zero_buffers(tables.buffers(), tables.inputs), *split_disposable_resources]
+    if getattr(weights, "scale_scratch", ()):
+        disposable.append(weights.scale_scratch)
+    disposable.extend(inputs.zero_initialized_tensors())
+    disposable.extend((frame, sequence))
+    disposable.extend(state_zero_initialized_tensors(requests, admission, commands))
     if repack_scratch is not None:
-        disposable.append(repack_scratch)
+        disposable.extend(repack_resources)
+    if speculation is not None:
+        disposable.extend(main_speculation_zero_initialized_tensors(
+            speculation_rng, speculation_generation, speculation_offset))
     if vision_state is not None:
         disposable.append(vision_state.arena)
         disposable.extend(vision_inputs.disposable_tensors())
+        disposable.extend(vision_inputs.zero_initialized_tensors())
+        disposable.extend(vision_prefill.zero_initialized_tensors())
+        disposable.extend(vision_state.zero_initialized_tensors())
+    if lookahead_inputs is not None:
+        disposable.extend(lookahead_inputs.zero_initialized_tensors())
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward
@@ -5987,8 +7185,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges(),
-                           *ep_zero_ranges),
+                           *storage_ranges(disposable), *completion_zero_ranges(completion), *tiered.zero_ranges(),
+                           *ep_zero_ranges,
+                           *storage_ranges([*ep_runtime_zero_tensors(ep_runtimes)]),
+                           *storage_ranges(repack_zero_tensors),
+                           *storage_ranges(ep_helper_zero_live_tensors(forwards))),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,

@@ -210,6 +210,28 @@ def test_load_ep_shadow_profile_schemas_and_fail_closed(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=match):
             ds41_weights.load_ep_shadow_profile(bad_path, num_layers=2, total_experts=8)
 
+    # 5) Budget-only {"shadow_experts": ...} profile has no routing override but validates budgets.
+    budget_only = tmp_path / "budget_only.json"
+    budgets = [2, 1]
+    raw_budget = json.dumps({"shadow_experts": budgets}).encode("utf-8")
+    budget_only.write_bytes(raw_budget)
+    parsed_budget, digest_budget = ds41_weights.load_ep_shadow_profile(
+        budget_only, num_layers=2, total_experts=8
+    )
+    assert parsed_budget == {}
+    assert digest_budget == hashlib.sha256(raw_budget).hexdigest()
+    assert ds41_config.read_ep_shadow_layer_budgets(
+        budget_only, num_layers=2, max_shadow_experts=2
+    ) == (2, 1)
+    # Concurrent routing+shadow_experts still validates both sources.
+    mixed = tmp_path / "mixed.json"
+    mixed.write_text(
+        json.dumps({"expert_ids": [[6, 1], [2, 3]], "shadow_experts": budgets}),
+        encoding="utf-8",
+    )
+    parsed_mixed, _ = ds41_weights.load_ep_shadow_profile(mixed, num_layers=2, total_experts=8)
+    assert parsed_mixed == {0: ("expert_ids", (6, 1)), 1: ("expert_ids", (2, 3))}
+
 
 @pytest.mark.parametrize("layout", ["interleaved", "contiguous"])
 def test_plan_layer_ep_shadow_experts_bias_counts_and_sparse_pad(layout: str) -> None:

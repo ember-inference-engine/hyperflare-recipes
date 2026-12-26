@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit export-kit inputs, adapted from contributor and contributor.
+"""Explicit export-kit inputs audit for DeepSeek-V4.1-Flash packages.
 
 See Ember tools/export-kit/preflight.py (Apache-2.0) and the cache layout in
 1190-unified-export-kit.md. Never discover an input path from a replay command.
 """
 
+import errno
 import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import tomllib
 
 
@@ -19,12 +21,148 @@ MAX_NAMES = 65536
 MAX_BYTES = 4 << 20
 
 
+def _file_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def _read(path):
-    with path.open("rb") as stream:
-        data = stream.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise ValueError(f"{path}: exceeds {MAX_BYTES} bytes")
-    return data.decode("utf-8"), {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
+    try:
+        entry_before = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot open: {exc}") from exc
+    if stat.S_ISREG(entry_before.st_mode):
+        symlink_entry = False
+        target_before = entry_before
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+    elif stat.S_ISLNK(entry_before.st_mode):
+        symlink_entry = True
+        try:
+            target_before = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"{path}: cannot open: {exc}") from exc
+        if not stat.S_ISREG(target_before.st_mode):
+            raise ValueError(f"{path}: expected a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    else:
+        raise ValueError(f"{path}: expected a regular file")
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if not symlink_entry and exc.errno == getattr(errno, "ELOOP", None):
+            raise ValueError(f"{path}: changed while reading: {exc}") from exc
+        raise ValueError(f"{path}: cannot open: {exc}") from exc
+    entry_identity = _file_identity(entry_before)
+    target_identity = _file_identity(target_before)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: expected a regular file")
+        if _file_identity(before) != target_identity:
+            raise ValueError(f"{path}: changed while reading")
+        if before.st_size > MAX_BYTES:
+            raise ValueError(f"{path}: exceeds {MAX_BYTES} bytes")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(1 << 20, MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise ValueError(f"{path}: exceeds {MAX_BYTES} bytes")
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) != before.st_size or _file_identity(after) != target_identity:
+        raise ValueError(f"{path}: changed while reading")
+    try:
+        target_after = os.stat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: changed while reading: {exc}") from exc
+    if not stat.S_ISREG(target_after.st_mode) or _file_identity(target_after) != target_identity:
+        raise ValueError(f"{path}: changed while reading")
+    try:
+        entry_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: changed while reading: {exc}") from exc
+    if symlink_entry:
+        if not stat.S_ISLNK(entry_after.st_mode) or _file_identity(entry_after) != entry_identity:
+            raise ValueError(f"{path}: changed while reading")
+        try:
+            target_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"{path}: changed while reading: {exc}") from exc
+        if not stat.S_ISREG(target_final.st_mode) or _file_identity(target_final) != target_identity:
+            raise ValueError(f"{path}: changed while reading")
+    elif not stat.S_ISREG(entry_after.st_mode) or _file_identity(entry_after) != entry_identity:
+        raise ValueError(f"{path}: changed while reading")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: invalid UTF-8: {exc}") from exc
+    return text, {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _forward_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _hash_forward(path):
+    """Hash one staging forward from a bounded, non-blocking, stable snapshot."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open forward {path}: {exc}") from exc
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"forward {path} is not a regular file")
+            remaining = before.st_size + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"cannot read forward {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if total != before.st_size or _forward_identity(before) != _forward_identity(after):
+        raise ValueError(f"forward {path} changed while reading")
+    try:
+        current = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"forward {path} changed while reading: {exc}") from exc
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or _forward_identity(current) != _forward_identity(before)
+    ):
+        raise ValueError(f"forward {path} changed while reading")
+    return digest.hexdigest()
 
 
 def command_option(tokens, name):
@@ -78,6 +216,8 @@ def _forwards(root, manifest, issues):
             path = Path(base) / name
             if path.is_symlink() or "donor" in name.lower():
                 issues.append(f"unexpected symlink or donor artifact: {path}")
+            elif not (path.is_dir() or path.is_file()):
+                issues.append(f"unexpected non-regular staging artifact: {path}")
             elif name.endswith(".bin"):
                 if path.is_file() and not path.stat().st_size:
                     issues.append(f"empty forward: {name}")
@@ -85,8 +225,12 @@ def _forwards(root, manifest, issues):
                     issues.append(f"unexpected forward: {path}")
                     continue
                 found.add(name)
-                with path.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != expected[name]:
+                try:
+                    digest = _hash_forward(path)
+                except ValueError as exc:
+                    issues.append(f"invalid forward: {name}: {exc}")
+                else:
+                    if digest != expected[name]:
                         issues.append(f"forward digest mismatch: {name}")
     for name in sorted(expected.keys() - found):
         issues.append(f"missing forward: {name}")
@@ -99,37 +243,87 @@ def _cache_ref(value):
     return value
 
 
+def _symlink_component(root, parts):
+    path = root
+    for part in parts:
+        path /= part
+        if path.is_symlink():
+            return path
+    return None
+
+
+def _cache_entry(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "invalid", None
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink", info
+    if stat.S_ISREG(info.st_mode):
+        return "regular", info
+    return "non-regular", info
+
+
 def _caches(paths, model, subset, expected_ref, issues):
     preparation = paths["kernel_cache"] / "b12x/preparation"
+    if (_symlink_component(paths["kernel_cache"], ("b12x", "preparation")) is not None
+            or not preparation.is_dir()):
+        raise ValueError(f"kernel preparation cache must be a real directory without symlinks: {preparation}")
     warm = False
     for file in sorted(preparation.iterdir()):
-        if not file.is_file():
+        kind, info = _cache_entry(file)
+        if kind == "symlink":
+            issues.append(f"unexpected symlink in kernel preparation cache: {file.name}")
+            continue
+        if kind == "non-regular":
+            if file.name.endswith((".json", ".sqlite3", "-wal", "-shm")):
+                issues.append(f"non-regular kernel preparation artifact: {file.name}")
+            continue
+        if kind != "regular":
             continue
         if file.name.endswith(".progress.sqlite3"):
             wal = file.with_name(file.name + "-wal")
             shm = file.with_name(file.name + "-shm")
-            if not file.stat().st_size or wal.is_file() != shm.is_file():
+            wal_kind, _ = _cache_entry(wal)
+            shm_kind, _ = _cache_entry(shm)
+            if "symlink" in (wal_kind, shm_kind) or "non-regular" in (wal_kind, shm_kind):
+                issues.append(f"non-regular or symlinked WAL/SHM companion: {file.name}")
+            elif not info.st_size or (wal_kind == "regular") != (shm_kind == "regular"):
                 issues.append(f"empty database or incomplete WAL/SHM pair: {file.name}")
             else:
                 warm = True
-        elif file.suffix == ".json" and file.stat().st_size:
+        elif file.suffix == ".json" and info.st_size:
             warm = True
     if not warm:
         issues.append(f"no preparation artifacts in {preparation}")
-    core = paths["core_cache"]
-    if subset:
-        core /= "graph-subsets"
+    core_root = paths["core_cache"]
+    core = core_root / "graph-subsets" if subset else core_root
+    core_parts = ("graph-subsets",) if subset else ()
     ref = None
     if model is not None:
         repo = model.partition("@")[0]
         if any(part in ("", ".", "..") for part in repo.split("/")) or re.search(r"[\s\x00-\x1f\x7f\\]", repo):
             raise ValueError("expected a model repository")
         key = repo.replace("/", "_2F")
-        ref = _cache_ref(_read(core / "refs" / key)[0].strip())
+        ref_symlink = _symlink_component(core_root, core_parts + ("refs", key))
+        if ref_symlink is not None:
+            raise ValueError(f"core cache reference path must not contain symlinks: {ref_symlink}")
+        ref_path = core / "refs" / key
+        ref_kind, _ = _cache_entry(ref_path)
+        if ref_kind not in ("regular", "missing"):
+            raise ValueError(f"core cache reference must be a regular file: {ref_path}")
+        ref = _cache_ref(_read(ref_path)[0].strip())
         if expected_ref is not None and ref != _cache_ref(expected_ref):
             issues.append("core cache reference differs from --expected-cache-ref")
-        carrier = core / "models" / key / ref / "model.safetensors"
-        if not carrier.is_file() or not carrier.stat().st_size:
+        carrier_parts = ("models", key, ref, "model.safetensors")
+        carrier_symlink = _symlink_component(core_root, core_parts + carrier_parts)
+        carrier = core.joinpath(*carrier_parts)
+        carrier_kind, carrier_info = _cache_entry(carrier)
+        if carrier_symlink is not None or carrier_kind in ("symlink", "non-regular"):
+            issues.append(f"core cache carrier must be a regular file without symlinks: {carrier}")
+        elif carrier_kind != "regular" or not carrier_info.st_size:
             issues.append(f"missing or empty core cache carrier: {carrier}")
     return {"kernel_artifacts_present": warm, "core_root": str(core), "model": model, "ref": ref}
 

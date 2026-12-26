@@ -4,7 +4,7 @@
 
 """Project one deployment's scoped parameters from the packed manifest.
 
-Adapted from contributor's wire reader. Ember's payload2/schema.rs and
+Minimal Flare manifest wire reader matching Ember's payload2/schema.rs and
 payload2/tests/unserved/dual_mode_boundary.rs define the envelope path;
 preparation.rs consumes the typed values. This is not signature verification.
 """
@@ -28,6 +28,10 @@ def _varint(data, pos):
             raise ValueError("manifest varint exceeds uint64")
         value |= (byte & 127) << shift
         if byte < 128:
+            # Canonical protobuf varints use the fewest seven-bit groups: a
+            # multi-byte encoding whose final byte is zero is overlong.
+            if byte == 0 and shift:
+                raise ValueError("non-canonical manifest varint")
             return value, pos
 
 
@@ -74,7 +78,12 @@ def _record(data, schema, *, strict=False, optional=(), repeated=()):
 
 
 def check_body_records(manifest, check_frame, limit):
-    """Check signed child framing without interpreting compressed contents."""
+    """Check signed child framing without interpreting compressed contents.
+
+    Each signed child must carry exactly one of its inline body field or its
+    external body-reference field, including when an inline body is present
+    with zero length.
+    """
     deployments = set()
     ranks = set()
     decoded = stored = external = 0
@@ -98,9 +107,11 @@ def check_body_records(manifest, check_frame, limit):
         seen.add(key)
         inline = child.get(body)
         reference = child.get(body + 2)
-        if bool(inline) == (reference is not None):
+        has_inline = body in child
+        has_reference = body + 2 in child
+        if has_inline == has_reference or (has_inline and not inline):
             raise ValueError("expected exactly one inline or external body")
-        if inline:
+        if has_inline:
             decoded += len(inline)
         else:
             record = _record(reference, {1: 2, 2: 0, 3: 0}, strict=True)
@@ -112,7 +123,7 @@ def check_body_records(manifest, check_frame, limit):
             external += 1
         if decoded > 1 << 30:
             raise ValueError("aggregate decoded body size exceeds 1 GiB")
-        if not inline:
+        if not has_inline:
             check_frame(digest.hex(), size)
     if not deployments or any(dep not in deployments for dep, _ in ranks):
         raise ValueError("missing signed deployment")
@@ -134,7 +145,7 @@ def _label(data, limit, kind):
 
 
 def location_counts(raw, header, *, companions=None):
-    """Check Ember payload2/parse.rs LocationSet rules (contributor)."""
+    """Check Ember payload2/parse.rs LocationSet rules."""
     seen = set()
     external = 0
     version = None

@@ -58,6 +58,7 @@ from .pool import ContinuationPool, continuation_layout, page_bytes
 from .weights import ModelWeights, NRV2_MOCK_MODES, inspect_nemotron_checkpoint
 from .vision import PATCH_CAPACITIES, FEATURES, HIDDEN, VisionInputs, VisionScratch, PreparedVision
 from .vision_state import PreparedVisionGeneration
+from .state_zero import zero_initialized_tensors
 from .recipe import NemotronHParameters, RECIPE
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -517,7 +518,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             (scoring, prefill_collective, vocabulary_collective, result_collective, collective)) if c is not None),
         graph_resources=(() if observers is None else (observers,)),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges([arena.tensor, vision_state.arena]), *completion.zero_ranges()),
+                           *storage_ranges([arena.tensor, vision_state.arena]),
+                           *storage_ranges(zero_initialized_tensors(
+                               requests, inputs, admission, commands, frame, sequence,
+                               vision_inputs, vision_prefill, vision_state)),
+                           *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards,
                    compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
                    vocabulary_collective, result_collective, speculation, vision_state, vision_inputs,

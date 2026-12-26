@@ -53,6 +53,19 @@ class MegaAttentionWorkspace:
         self.compute_sm_count = compute_sm_count
         self.device = self.tensors[0].device
 
+    def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return the persistent zero-initialized workspace tensors.
+
+        These are runtime synchronization/partial storage rather than weights, so
+        export callers omit them from the serialized core image and initialize
+        them to zero at load.
+        """
+        return tuple(self.tensors)
+
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return ``(data_ptr, nbytes)`` ranges for the zero-initialized tensors."""
+        return tuple((int(t.data_ptr()), int(t.nbytes)) for t in self.zero_tensors())
+
 
 def _spec(tensor):
     return None if tensor is None else (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype, tensor.device)

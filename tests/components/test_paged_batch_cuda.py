@@ -113,6 +113,6 @@ def test_queued_decode_uses_pending_device_token_and_rejects_invalid_state(rank,
     graph.replay()
     torch.cuda.synchronize()
     assert requests.status[0].item() == ERROR
-    assert requests.error_code[0].item() == 32
+    assert requests.error_code[0].item() == 288
     assert requests.consumed_tokens[0].item() == 5
     graph.reset()

@@ -301,3 +301,233 @@ def test_can_defer_early_prefetch_tracks_active_early_embed_prefetcher(has_prefe
             source, target, prefix_limits, torch.zeros((2, 1, 7)), name="prefetcher-probe"
         )
     assert packed._can_defer_early_prefetch is has_prefetcher
+
+
+class _FailClosedCpuCausalPrefixAllocator:
+    def functional(self):
+        return self
+
+    def __call__(self, confidence, slots, submitted, source_valid, prefix_limits, query_lengths):
+        bad = submitted & (~source_valid | (prefix_limits < 1))
+        admitted = torch.zeros_like(submitted) if bool(bad.any().item()) else submitted.clone()
+        query_lengths.copy_(torch.where(admitted, prefix_limits, 0))
+        return admitted
+
+
+def _make_multi_lane_fixture(*, batch=2, width=4, vocab=32, fail_lane1=None):
+    from hyperflare_recipes.components.parallel_draft import DraftProposalState
+    from hyperflare_recipes.components.speculation import (
+        PreparedSpeculativeCommit,
+        SpeculativeAcceptance,
+        SpeculativeRngState,
+    )
+    from ignition.components.completion import CompletionOutputs
+    from ignition.components.sampling import DeviceRequestState, ERROR, RequestAdmission
+
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=batch)
+    for slot in range(batch):
+        state.admit(
+            slot,
+            RequestAdmission(generation=slot + 1, seed=42 + slot, max_new_tokens=32, temperature=1.0, top_k=0, top_p=1.0),
+            list(range(10)),
+            consumed_tokens=10,
+        )
+        state.generated_tokens[slot] = 1
+        state.pending_token[slot] = 5 + slot
+        state.histogram[slot, 5 + slot] = 1
+        state.rng_counter[slot] = 1
+
+    if fail_lane1 == "preexisting_error":
+        state.status[1] = ERROR
+        state.error_code[1] = 288
+
+    query_lengths = torch.zeros(batch, dtype=torch.int32)
+    prefix_limits = torch.full((batch,), width, dtype=torch.int32)
+    row_slot_ids = torch.arange(batch, dtype=torch.int32)
+    row_generations = torch.arange(1, batch + 1, dtype=torch.int64)
+    live_rows = torch.tensor([batch], dtype=torch.int32)
+    completion = CompletionOutputs.allocate((2, batch, 16 + width), device="cpu")
+    frame = torch.tensor([0], dtype=torch.int32)
+    sequence = torch.tensor([9], dtype=torch.int64)
+    rng = SpeculativeRngState.allocate("cpu", capacity=batch)
+    rng.generation.copy_(row_generations)
+    rng.target_offset.zero_()
+
+    acceptance = SpeculativeAcceptance.allocate(batch, width, "cpu")
+    inputs_tpl = torch.stack(
+        [torch.arange(5 + slot, 5 + slot + width, dtype=torch.int64) for slot in range(batch)], dim=0
+    )
+    commit = PreparedSpeculativeCommit(
+        state,
+        acceptance,
+        inputs_tpl,
+        row_slot_ids,
+        row_generations,
+        live_rows,
+        completion,
+        frame,
+        sequence,
+        logprobs=_NoLogprobs(),
+        rng=rng,
+        token_limits=query_lengths,
+    )
+    commit.prepare()
+    commit.functional()
+
+    owner = SimpleNamespace(
+        dp_ep=False,
+        inputs=SimpleNamespace(
+            query_lengths=query_lengths,
+            row_slot_ids=row_slot_ids,
+            row_generations=row_generations,
+            live_rows=live_rows,
+        ),
+        requests=state,
+        pool=SimpleNamespace(backing=torch.empty(0)),
+        weights=SimpleNamespace(
+            shard=SimpleNamespace(rank=0, world_size=1),
+            draft=SimpleNamespace(confidence_head=None),
+        ),
+        collectives={"runtime": None, "vocabulary_runtime": None, "coordinator": None},
+        session=None,
+        frame=frame,
+    )
+
+    def fake_propose(advance_rng=False, probabilities=None):
+        active = torch.ones((batch,), dtype=torch.bool)
+        if fail_lane1 == "proposal_validation_error":
+            state.status[1] = ERROR
+            state.error_code[1] = 288
+            active[1] = False
+        elif fail_lane1 == "preexisting_error":
+            active[1] = False
+        elif fail_lane1 == "running_corrupt_proposal":
+            active[1] = False
+        return DraftProposalState(
+            before=torch.full((batch,), 10, dtype=torch.int64),
+            active=active,
+            candidates=inputs_tpl.clone(),
+            drafts=inputs_tpl[:, 1:].clone(),
+            valid=torch.ones((batch, width - 1), dtype=torch.bool),
+            base_offset=torch.zeros(batch, dtype=torch.int64),
+            metadata=None,
+            confidence=torch.full((batch, width - 1), 0.9, dtype=torch.float32),
+        )
+
+    def fake_verify(admitted, *, probabilities, proposal):
+        acc = SpeculativeAcceptance.allocate(batch, width, "cpu")
+        ql = owner.inputs.query_lengths[:batch]
+        valid = admitted & (ql >= 1) & (ql <= width)
+        acc.valid.copy_(valid)
+        acc.offered_drafts.copy_((ql - 1).clamp(0, width - 1))
+        acc.accepted_drafts.copy_(torch.where(valid, acc.offered_drafts, 0))
+        acc.proposed_count.copy_(torch.where(valid, acc.accepted_drafts + 1, 0))
+        acc.rng_increment.copy_(torch.where(valid, 8, 0))
+        acc.token_ids.copy_(torch.where(valid[:, None], proposal.candidates + 1, -1))
+        committed = commit(torch.zeros((batch, width, vocab)), acceptance=acc, inputs=proposal.candidates)
+        return None, acc, committed
+
+    source = SimpleNamespace(
+        batch=batch,
+        width=width,
+        owner=owner,
+        probability_shape=(batch, width - 1, vocab),
+        distribution_confidence=True,
+        propose=fake_propose,
+        commit_draft_rng=lambda *, proposal: None,
+    )
+    target = SimpleNamespace(
+        batch=batch,
+        width=width,
+        owner=owner,
+        target_token_capacity=batch * width,
+        verify=fake_verify,
+    )
+    return owner, state, completion, prefix_limits, source, target
+
+
+@pytest.mark.parametrize("split_mode", [False, True])
+@pytest.mark.parametrize("fail_kind", ["proposal_validation_error", "preexisting_error"])
+def test_errored_lane_does_not_kill_healthy_siblings(split_mode, fail_kind):
+    from unittest.mock import patch
+
+    from hyperflare_recipes.components.packed_speculation import (
+        PreparedSplitProposalRound,
+        PreparedSplitVerifyRound,
+        SplitProposalStorage,
+    )
+    from ignition.components.sampling import ERROR, RUNNING
+
+    owner, state, completion, prefix_limits, source, target = _make_multi_lane_fixture(
+        batch=2, width=4, vocab=32, fail_lane1=fail_kind
+    )
+    with patch(
+        "hyperflare_recipes.components.packed_speculation.PreparedCausalPrefixAllocation",
+        lambda *a, **kw: _FailClosedCpuCausalPrefixAllocator(),
+    ):
+        if split_mode:
+            storage = SplitProposalStorage.allocate(2, 4, 32, device="cpu")
+            prop = PreparedSplitProposalRound(
+                source, prefix_limits, torch.zeros((2, 2, 3)), storage, name="split-prop"
+            )
+            verify = PreparedSplitVerifyRound(
+                target, prefix_limits, storage, proposal_width=4, name="split-verify"
+            )
+            prop()
+            assert storage.submitted[:2].tolist() == [True, False]
+            _, _, committed = verify()
+        else:
+            packed = PreparedPackedSpeculativeRound(
+                source, target, prefix_limits, torch.zeros((2, 2, 3)), name="packed-iso"
+            )
+            _, _, committed = packed()
+
+    assert owner.inputs.query_lengths.tolist() == [4, 0]
+    assert committed.emitted_count.tolist() == [4, 0]
+    assert state.status.tolist() == [RUNNING, ERROR]
+    assert state.error_code.tolist() == [0, 288]
+    assert completion.records[0, 0, 5:7].tolist() == [RUNNING, 0]
+    assert completion.records[0, 1, 5:7].tolist() == [ERROR, 288]
+
+
+@pytest.mark.parametrize("split_mode", [False, True])
+def test_running_corrupt_proposal_still_fails_closed_for_cohort(split_mode):
+    from unittest.mock import patch
+
+    from hyperflare_recipes.components.packed_speculation import (
+        PreparedSplitProposalRound,
+        PreparedSplitVerifyRound,
+        SplitProposalStorage,
+    )
+    from ignition.components.sampling import ERROR
+
+    owner, state, completion, prefix_limits, source, target = _make_multi_lane_fixture(
+        batch=2, width=4, vocab=32, fail_lane1="running_corrupt_proposal"
+    )
+    with patch(
+        "hyperflare_recipes.components.packed_speculation.PreparedCausalPrefixAllocation",
+        lambda *a, **kw: _FailClosedCpuCausalPrefixAllocator(),
+    ):
+        if split_mode:
+            storage = SplitProposalStorage.allocate(2, 4, 32, device="cpu")
+            prop = PreparedSplitProposalRound(
+                source, prefix_limits, torch.zeros((2, 2, 3)), storage, name="split-prop-corrupt"
+            )
+            verify = PreparedSplitVerifyRound(
+                target, prefix_limits, storage, proposal_width=4, name="split-verify-corrupt"
+            )
+            prop()
+            assert storage.submitted[:2].tolist() == [True, True]
+            _, _, committed = verify()
+        else:
+            packed = PreparedPackedSpeculativeRound(
+                source, target, prefix_limits, torch.zeros((2, 2, 3)), name="packed-corrupt"
+            )
+            _, _, committed = packed()
+
+    assert owner.inputs.query_lengths.tolist() == [0, 0]
+    assert committed.emitted_count.tolist() == [0, 0]
+    assert state.status.tolist() == [ERROR, ERROR]
+    assert state.error_code.tolist() == [6, 6]
+    assert completion.records[0, 0, 5:7].tolist() == [ERROR, 6]
+    assert completion.records[0, 1, 5:7].tolist() == [ERROR, 6]

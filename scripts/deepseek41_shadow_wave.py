@@ -12,7 +12,10 @@ including zero-slot layers that emit an empty expert list.
 import argparse
 from collections import Counter, defaultdict
 import json
+import math
+import os
 from pathlib import Path
+import stat
 import sys
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -24,33 +27,124 @@ from deepseek41_shadow_layer_budgets import parse_layer_budgets
 
 LAYERS = 40
 EXPERTS = 384
+MAX_TRACE_BYTES = 128 << 20
+MAX_TRACE_LINE_BYTES = 1 << 20
+
+
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON field {key}")
+        fields[key] = value
+    return fields
+
+
+def _finite_number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {token}")
+    return value
+
+
+def _read_trace_snapshot(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot open trace: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: trace must be a regular file")
+        if before.st_size > MAX_TRACE_BYTES:
+            raise ValueError(f"{path}: trace exceeds 128 MiB")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(1 << 20, MAX_TRACE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_TRACE_BYTES:
+                raise ValueError(f"{path}: trace exceeds 128 MiB")
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    identity = (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    )
+    if len(raw) != before.st_size or identity != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ):
+        raise ValueError(f"{path}: trace changed while reading")
+    try:
+        current = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: trace changed while reading: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode) or identity != (
+        current.st_dev,
+        current.st_ino,
+        current.st_size,
+        current.st_mtime_ns,
+        current.st_ctime_ns,
+    ):
+        raise ValueError(f"{path}: trace changed while reading")
+    return raw
 
 
 def read_trace(path, owners, world):
     traffic = [Counter() for _ in range(LAYERS)]
     frequency = [Counter() for _ in range(LAYERS)]
-    with path.open(encoding="utf-8") as stream:
-        for line_no, line in enumerate(stream, 1):
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError(f"line {line_no}: expected a JSON object")
-            wave, layer, src = row.get("wave"), row.get("layer"), row.get("rank")
-            ids, count = row.get("expert_ids"), row.get("count", 1)
-            if not (
-                type(wave) is int and wave >= 0 and type(layer) is int and 0 <= layer < LAYERS
-                and type(src) is int and 0 <= src < world and type(count) is int and count > 0
-                and isinstance(ids, list) and len(ids) == 6
-                and all(type(e) is int and 0 <= e < EXPERTS for e in ids) and len(set(ids)) == 6
-            ):
-                raise ValueError(f"line {line_no}: invalid wave, layer, rank, count or live top-6 route")
-            bundles = {}
-            for expert in ids:
-                frequency[layer][expert] += count
-                dst = owners[expert]
-                if src != dst:
-                    bundles[dst] = bundles.get(dst, 0) | (1 << expert)
-            for dst, mask in bundles.items():
-                traffic[layer][wave, src, dst, mask] += count
+    raw = _read_trace_snapshot(path)
+    for line_no, raw_line in enumerate(raw.splitlines(), 1):
+        if len(raw_line) > MAX_TRACE_LINE_BYTES:
+            raise ValueError(
+                f"line {line_no}: trace line exceeds {MAX_TRACE_LINE_BYTES} bytes"
+            )
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"line {line_no}: invalid UTF-8: {exc}") from exc
+        try:
+            row = json.loads(
+                line,
+                object_pairs_hook=_unique_fields,
+                parse_constant=_finite_number,
+                parse_float=_finite_number,
+            )
+        except RecursionError as exc:
+            raise ValueError(f"line {line_no}: JSON nested too deeply") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"line {line_no}: invalid JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"line {line_no}: expected a JSON object")
+        wave, layer, src = row.get("wave"), row.get("layer"), row.get("rank")
+        ids, count = row.get("expert_ids"), row.get("count", 1)
+        if not (
+            type(wave) is int and wave >= 0 and type(layer) is int and 0 <= layer < LAYERS
+            and type(src) is int and 0 <= src < world and type(count) is int and count > 0
+            and isinstance(ids, list) and len(ids) == 6
+            and all(type(e) is int and 0 <= e < EXPERTS for e in ids) and len(set(ids)) == 6
+        ):
+            raise ValueError(f"line {line_no}: invalid wave, layer, rank, count or live top-6 route")
+        bundles = {}
+        for expert in ids:
+            frequency[layer][expert] += count
+            dst = owners[expert]
+            if src != dst:
+                bundles[dst] = bundles.get(dst, 0) | (1 << expert)
+        for dst, mask in bundles.items():
+            traffic[layer][wave, src, dst, mask] += count
     if not all(frequency):
         raise ValueError("include live routes for all 40 layers")
     return zip(traffic, frequency, strict=True)

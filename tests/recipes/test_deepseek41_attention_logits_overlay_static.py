@@ -603,6 +603,13 @@ class TestDeepSeek41AttentionLogitsOverlay(unittest.TestCase):
             draft.attention.selected.untyped_storage().data_ptr(),
             draft.local_logits.untyped_storage().data_ptr(),
         )
+        self.assertIsNone(draft.engram)
+        self.assertIs(draft.engram_residual, draft.residual)
+        with_engram = DraftScratch.allocate(
+            16, 16, 1, "cpu", candidate_tokens=1, full_logits_rows=0, include_engram=True,
+        )
+        self.assertIsNotNone(with_engram.engram)
+        self.assertIsNot(with_engram.engram_residual, with_engram.residual)
 
     def test_descending_and_ascending_slab_growth_rehoming_and_full_logits_disjointness(self):
         fake_torch, _, Scratch, _, decl_tensor = _build_production_scratch_env()
@@ -873,6 +880,101 @@ class TestDeepSeek41AttentionLogitsOverlay(unittest.TestCase):
                 Scratch.allocate(16, 4, 1, "cpu", local_logits_rows=bad)
             with self.assertRaises(ValueError):
                 Scratch.allocate(16, 4, 1, "cpu", full_logits_rows=bad)
+
+    def test_external_local_alias_still_overlays_attention_with_full_logits(self):
+        """A seeded local_logits alias must not disable the attention/full-logits overlay."""
+        fake_torch, AttentionScratch, Scratch, DraftScratch, _ = _build_production_scratch_env()
+        dev = fake_torch.device("cpu")
+        slab_key = ("scratch.attention_logits_overlay.bfloat16", fake_torch.uint8, dev)
+        local_key = ("scratch.local_logits", fake_torch.bfloat16, dev)
+        logits_key = ("scratch.logits", fake_torch.bfloat16, dev)
+
+        for tokens, samples, world, full_rows in ((8, 8, 1, 8), (16, 1, 4, 1)):
+            examples: dict = {}
+            shard = _FakeShard(0, world)
+            first, last = shard.padded_partition(8)
+            heads = (last - first) * 8
+            vocabulary = 129280 // world
+            external = fake_torch.zeros((samples, vocabulary), dtype=fake_torch.bfloat16, device="cpu")
+            external_ptr = external.untyped_storage().data_ptr()
+            examples[local_key] = external
+
+            draft = DraftScratch.allocate(
+                tokens, samples, world, "cpu", candidate_tokens=1,
+                full_logits_rows=full_rows, examples=examples,
+            )
+            attn_entries = tuple(
+                entry
+                for entry in overlay_mod.deepseek41_attention_working_entries(tokens, heads)
+                if entry[0] not in AttentionScratch.ATTENTION_INDEXER_ROLES
+            )
+            logits_entries = (("scratch.logits", full_rows * 129280 * 2),)
+            layout = overlay_mod.plan_overlay(attn_entries, logits_entries)
+            self.assertEqual(layout.saved_bytes, min(
+                sum(size for _, size in attn_entries), full_rows * 129280 * 2
+            ))
+
+            self.assertIn(slab_key, examples)
+            slab = examples[slab_key]
+            slab_ptr = slab.untyped_storage().data_ptr()
+            self.assertEqual(slab.numel(), layout.slab_bytes)
+            self.assertNotEqual(slab_ptr, external_ptr)
+            self.assertIs(examples[local_key], external)
+            self.assertEqual(draft.local_logits.untyped_storage().data_ptr(), external_ptr)
+            self.assertEqual(draft.local_logits.storage_offset(), 0)
+
+            self.assertEqual(draft.logits.untyped_storage().data_ptr(), slab_ptr)
+            self.assertEqual(examples[logits_key].untyped_storage().data_ptr(), slab_ptr)
+            self.assertFalse(_tensors_overlap(draft.logits, draft.local_logits))
+
+            working = (
+                draft.attention.projected,
+                draft.attention.query_low,
+                draft.attention.query,
+                draft.attention.window_values,
+                draft.attention.attended,
+                draft.attention.output,
+            )
+            for index, tensor in enumerate(working):
+                self.assertEqual(tensor.untyped_storage().data_ptr(), slab_ptr)
+                self.assertEqual((tensor.data_ptr() - slab.data_ptr()) % 256, 0)
+                for other in working[index + 1:]:
+                    self.assertFalse(_tensors_overlap(tensor, other))
+            skipped_indexer = (
+                draft.attention.index_query,
+                draft.attention.index_weights,
+                draft.attention.index_keys,
+                draft.attention.normalized_keys,
+                draft.attention.selected,
+                draft.attention.candidates,
+                draft.attention.candidate_counts,
+            )
+            for tensor in skipped_indexer:
+                self.assertEqual(tensor.numel(), 0)
+                self.assertNotEqual(tensor.untyped_storage().data_ptr(), slab_ptr)
+                self.assertFalse(_tensors_overlap(tensor, draft.local_logits))
+
+    def test_external_local_alias_preserves_shared_foreign_attention_views(self):
+        """Shared caller examples with existing attention views keep the legacy no-overlay path."""
+        fake_torch, _, Scratch, DraftScratch, _ = _build_production_scratch_env()
+        dev = fake_torch.device("cpu")
+        bf16_slab_key = ("scratch.attention_logits_overlay.bfloat16", fake_torch.uint8, dev)
+        examples: dict = {}
+        target = Scratch.allocate(
+            16, 8, 1, "cpu", candidate_tokens=4, local_logits_rows=8,
+            full_logits_rows=0, examples=examples,
+        )
+        target_slab_ptr = target.local_logits.untyped_storage().data_ptr()
+        alias = target.local_logits.view(fake_torch.bfloat16).view(-1)[:8 * 129280].view((8, 129280))
+        examples[("scratch.local_logits", fake_torch.bfloat16, dev)] = alias
+        draft = DraftScratch.allocate(
+            8, 8, 1, "cpu", candidate_tokens=1, full_logits_rows=8, examples=examples,
+        )
+        self.assertNotIn(bf16_slab_key, examples)
+        self.assertEqual(draft.local_logits.untyped_storage().data_ptr(), target_slab_ptr)
+        self.assertEqual(draft.attention.query.untyped_storage().data_ptr(), target_slab_ptr)
+        self.assertNotEqual(draft.logits.untyped_storage().data_ptr(), target_slab_ptr)
+        self.assertFalse(_tensors_overlap(draft.logits, draft.local_logits))
 
     def test_randomized_allocation_sequences_preserve_full_span_disjointness(self):
         import random

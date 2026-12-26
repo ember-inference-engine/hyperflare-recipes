@@ -139,6 +139,134 @@ def test_invalid_geometry_is_rejected():
         raise AssertionError("expected ValueError for local_hidden=0")
 
 
+class _FakeStorage:
+    def __init__(self, label):
+        self.label = label
+
+
+class _FakeContextTensor:
+    def __init__(self, storage, shape, offset):
+        self.storage = storage
+        self.shape = tuple(shape)
+        self.offset = offset
+
+
+def _fake_materialize_context(plan, *, routed):
+    """Pure-Python stand-in for PreparedContext.materialize storage wiring."""
+    targets = {
+        target.role: target
+        for target in layout.context_scratch_materialization_targets(
+            plan, routed=routed
+        )
+    }
+    storages = {}
+    allocated = []
+    if routed:
+        routed_storage = _FakeStorage("routed")
+        allocated.append(routed_storage)
+    else:
+        routed_storage = None
+        for backing, role in (
+            ("projected", layout.CONTEXT_PROJECTED_ROLE),
+            ("main", layout.CONTEXT_MAIN_ROLE),
+        ):
+            storages[backing] = _FakeStorage(backing)
+            allocated.append(storages[backing])
+    materialized = {}
+    for view in plan.views:
+        target = targets[view.role]
+        if target.backing == "dedicated":
+            storage = _FakeStorage(f"dedicated:{view.role}")
+            allocated.append(storage)
+        elif target.backing == "routed":
+            storage = routed_storage
+        else:
+            storage = storages[target.backing]
+        materialized[view.role] = _FakeContextTensor(
+            storage, view.shape, target.offset
+        )
+    return materialized, allocated
+
+
+def test_fallback_root_roles_are_allocated_once_and_aliases_slice_them():
+    wide = layout.plan_context_scratch(2048, 5120, 512 * 3)
+    tensors, allocated = _fake_materialize_context(wide, routed=False)
+    assert [storage.label for storage in allocated] == ["projected", "main"]
+    projected = tensors[layout.CONTEXT_PROJECTED_ROLE]
+    main = tensors[layout.CONTEXT_MAIN_ROLE]
+    kv = tensors[layout.CONTEXT_KV_ROLE]
+    normalized = tensors[layout.CONTEXT_NORMALIZED_ROLE]
+    assert projected.storage is not main.storage
+    assert kv.storage is projected.storage is normalized.storage
+    assert (projected.shape, projected.offset) == ((2048, 5120), 0)
+    assert (main.shape, main.offset) == ((2048, 5120), 0)
+    assert (kv.shape, kv.offset) == ((2048, 1536), 0)
+    assert (normalized.shape, normalized.offset) == ((2048, 512), 2048 * 1536)
+
+    narrow = layout.plan_context_scratch(1024, 5120, 512 * 3, local_hidden=1280)
+    narrow_tensors, narrow_allocated = _fake_materialize_context(
+        narrow, routed=False
+    )
+    assert [storage.label for storage in narrow_allocated] == ["projected", "main"]
+    assert (
+        narrow_tensors[layout.CONTEXT_LOCAL_PROJECTED_ROLE].storage
+        is narrow_tensors[layout.CONTEXT_MAIN_ROLE].storage
+    )
+    assert narrow_tensors[layout.CONTEXT_LOCAL_PROJECTED_ROLE].offset == 0
+
+    small = layout.plan_context_scratch(128, 1024, 512 * 3)
+    small_tensors, small_allocated = _fake_materialize_context(
+        small, routed=False
+    )
+    assert [storage.label for storage in small_allocated] == [
+        "projected",
+        "main",
+        "dedicated:dspark.context.kv",
+    ]
+    assert (
+        small_tensors[layout.CONTEXT_KV_ROLE].storage
+        is not small_tensors[layout.CONTEXT_PROJECTED_ROLE].storage
+    )
+    assert (
+        small_tensors[layout.CONTEXT_NORMALIZED_ROLE].storage
+        is small_tensors[layout.CONTEXT_PROJECTED_ROLE].storage
+    )
+
+
+def test_routed_materialization_uses_one_slab_with_packed_offsets():
+    wide = layout.plan_context_scratch(2048, 5120, 512 * 3)
+    tensors, allocated = _fake_materialize_context(wide, routed=True)
+    assert [storage.label for storage in allocated] == ["routed"]
+    routed = allocated[0]
+    for tensor in tensors.values():
+        assert tensor.storage is routed
+    assert tensors[layout.CONTEXT_PROJECTED_ROLE].offset == 0
+    assert tensors[layout.CONTEXT_MAIN_ROLE].offset == 2048 * 5120
+    assert tensors[layout.CONTEXT_KV_ROLE].offset == 0
+    assert tensors[layout.CONTEXT_NORMALIZED_ROLE].offset == 2048 * 1536
+
+    narrow = layout.plan_context_scratch(1024, 5120, 512 * 3, local_hidden=1280)
+    narrow_tensors, narrow_allocated = _fake_materialize_context(
+        narrow, routed=True
+    )
+    assert [storage.label for storage in narrow_allocated] == ["routed"]
+    assert (
+        narrow_tensors[layout.CONTEXT_LOCAL_PROJECTED_ROLE].storage
+        is narrow_tensors[layout.CONTEXT_MAIN_ROLE].storage
+    )
+    assert narrow_tensors[layout.CONTEXT_LOCAL_PROJECTED_ROLE].offset == 1024 * 5120
+    assert narrow_tensors[layout.CONTEXT_MAIN_ROLE].offset == 1024 * 5120
+
+    small = layout.plan_context_scratch(128, 1024, 512 * 3)
+    small_tensors, small_allocated = _fake_materialize_context(
+        small, routed=True
+    )
+    assert [storage.label for storage in small_allocated] == ["routed"]
+    assert small_tensors[layout.CONTEXT_KV_ROLE].storage is small_allocated[0]
+    assert small_tensors[layout.CONTEXT_KV_ROLE].offset == 2 * 128 * 1024
+    assert small_tensors[layout.CONTEXT_NORMALIZED_ROLE].offset == 0
+
+
 def test_prepared_context_and_bootstrap_use_lifetime_plan_not_role_literals():
     dspark_source = DSPARK_PATH.read_text()
     bootstrap_source = BOOTSTRAP_PATH.read_text()
@@ -151,7 +279,10 @@ def test_prepared_context_and_bootstrap_use_lifetime_plan_not_role_literals():
     assert 'alloc("dspark.context.kv"' not in dspark_source
     assert 'alloc("dspark.context.normalized"' not in dspark_source
     assert 'alloc("dspark.context.local_projected"' not in dspark_source
-    assert "backing.view(-1)[view.offset:view.offset + view.numel].view(view.shape)" in dspark_source
+    assert "context_scratch_materialization_targets(" in dspark_source
+    assert "backings[target.backing].view(-1)" in dspark_source
+    assert "target.offset:target.offset + view.numel" in dspark_source
+    assert "context_plan.unique_elements" in dspark_source
 
     # Bootstrap's preseed delegates role selection to the same pure helper and
     # no longer unconditionally declares the redundant context roles.

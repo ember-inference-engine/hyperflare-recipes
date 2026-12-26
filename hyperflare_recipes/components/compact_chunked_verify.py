@@ -112,8 +112,8 @@ if triton is not None and tl is not None:
         for r0 in range(0, CB, TILE):
             r = r0 + offs
             in_r = r < CB
-            slot = tl.load(FullSlots + b0_i32 + r, mask=in_r, other=-1).to(tl.int32)
             is_live = tl.load(FullLiveMask + b0_i32 + r, mask=in_r, other=0) != 0
+            slot = tl.load(FullSlots + b0_i32 + r, mask=in_r & is_live, other=-1).to(tl.int32)
             tl.store(OutSlots + r, tl.where(is_live, slot, neg1_i32), mask=in_r)
 
         for r0 in range(0, CB + 1, TILE):
@@ -139,7 +139,7 @@ if triton is not None and tl is not None:
         for s0 in range(0, total_s, TILE):
             s = s0 + offs
             in_s = s < total_s
-            raw_si = tl.load(SampleIndices + b0_w + s, mask=in_s, other=-1).to(tl.int64)
+            raw_si = tl.load(SampleIndices + b0_w + s, mask=in_s & (n_chunk > 0), other=-1).to(tl.int64)
             si_ok = in_s & (raw_si >= q_start_i64) & (raw_si < q_stop_i64)
             tl.store(OutSampleIndices + s, tl.where(si_ok, raw_si - q_start_i64, neg1_i64), mask=in_s)
 
@@ -157,9 +157,16 @@ if triton is not None and tl is not None:
         T: tl.constexpr,
         H: tl.constexpr,
         BLOCK_H: tl.constexpr = 512,
+        ZERO_TAIL: tl.constexpr = True,
         USE_PDL: tl.constexpr = False,
     ):
-        """Gather active chunk hidden rows and zero inactive tail rows (graph-safe)."""
+        """Gather active chunk hidden rows and optionally zero inactive tail rows (graph-safe).
+
+        When the downstream vocabulary projection uses live-token gating, rows at or above
+        ``ChunkLiveTokens`` are skipped by every M tile and request rows above
+        ``ChunkLiveRows`` early-return in the verification scorer, so the tail does not need
+        to be cleared (``ZERO_TAIL=False``) and an empty chunk performs no stores.
+        """
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
         row = tl.program_id(0).to(tl.int32)
@@ -172,7 +179,7 @@ if triton is not None and tl is not None:
             src_row = tl.minimum(tl.maximum(q_start + row, 0), T - 1).to(tl.int64)
             vals = tl.load(Hidden + src_row * h_stride + col, mask=in_h, other=0.0)
             tl.store(out_ptr, vals, mask=in_h)
-        else:
+        elif ZERO_TAIL:
             zeros = tl.zeros((BLOCK_H,), dtype=tl.float32).to(HiddenChunk.dtype.element_ty)
             tl.store(out_ptr, zeros, mask=in_h)
         if USE_PDL:
@@ -269,11 +276,19 @@ def slice_compact_verify_chunk(
     token_capacity: int,
     chunk_rows: int,
     buffers: dict,
+    zero_tail: bool = True,
 ) -> None:
-    """Slice request chunk ``[b0, b0 + chunk_batch)`` metadata & hidden rows into ``buffers``."""
+    """Slice request chunk ``[b0, b0 + chunk_batch)`` metadata & hidden rows into ``buffers``.
+
+    ``zero_tail=False`` is valid only when the consumer gates live rows (``head_live_tokens``)
+    and skips inactive request rows; it avoids clearing up to ``chunk_rows * hidden_dim``
+    hidden elements for clipped/empty chunks.
+    """
     b0 = int(b0)
     if b0 < 0 or b0 + chunk_batch > batch:
         raise ValueError(f"compact chunk [{b0}:{b0 + chunk_batch}] exceeds batch={batch}")
+    if type(zero_tail) is not bool:
+        raise TypeError("zero_tail must be a boolean")
     if hidden.device.type == "cuda":
         from .shortlist_topk import _supports_pdl
 
@@ -315,6 +330,7 @@ def slice_compact_verify_chunk(
             T=token_capacity,
             H=hidden_dim,
             BLOCK_H=block_h,
+            ZERO_TAIL=zero_tail,
             USE_PDL=use_pdl,
             num_warps=4,
             launch_pdl=use_pdl,
@@ -343,7 +359,8 @@ def slice_compact_verify_chunk(
     raw_si = sample_indices[b0 * width : (b0 + chunk_batch) * width].to(torch.int64)
     si_ok = (raw_si >= q_start) & (raw_si < q_start + n_chunk)
     buffers["sample_indices"].copy_(torch.where(si_ok, raw_si - q_start, -1))
-    buffers["hidden"].zero_()
+    if zero_tail:
+        buffers["hidden"].zero_()
     if n_chunk > 0:
         buffers["hidden"][:n_chunk].copy_(hidden[q_start : q_start + n_chunk])
 

@@ -657,7 +657,7 @@ def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
                 torch.cuda.synchronize()
                 assert observed_count.eq(0).all()
                 assert f.state.status[[3, 0]].eq(3).all()
-                assert f.state.error_code[[3, 0]].eq(32).all()
+                assert f.state.error_code[[3, 0]].eq(288).all()
                 for name, value in initial_state.items():
                     if name not in ("status", "error_code"):
                         assert torch.equal(getattr(f.state, name), value), name

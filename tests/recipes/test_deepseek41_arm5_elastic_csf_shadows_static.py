@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -31,18 +33,11 @@ def _load_module_direct(name: str, rel_path: str):
 
 def _load_shadow_modules():
     """Load shadow_csf, config, and shadow_accounting without importing torch or ignition."""
-    saved = {}
-    for key in (
-        "hyperflare_recipes",
-        "hyperflare_recipes.parameters",
-        "hyperflare_recipes.components",
-        "hyperflare_recipes.components.shadow_csf",
-        "hyperflare_recipes.recipes",
-        "hyperflare_recipes.recipes.deepseek41",
-        "hyperflare_recipes.recipes.deepseek41.config",
-        "hyperflare_recipes.recipes.deepseek41.shadow_accounting",
-    ):
-        saved[key] = sys.modules.get(key)
+    saved = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "hyperflare_recipes" or key.startswith("hyperflare_recipes.")
+    }
 
     pkg_root = types.ModuleType("hyperflare_recipes")
     pkg_root.__path__ = [str(REPO_ROOT / "hyperflare_recipes")]
@@ -76,11 +71,10 @@ def _load_shadow_modules():
         )
         return shadow_csf, config, accounting
     finally:
-        for key, prev in saved.items():
-            if prev is None:
+        for key in list(sys.modules):
+            if key == "hyperflare_recipes" or key.startswith("hyperflare_recipes."):
                 sys.modules.pop(key, None)
-            else:
-                sys.modules[key] = prev
+        sys.modules.update(saved)
 
 
 def _build_packed_csf_bytes(layout, seg_records: list[list[tuple[int, int]]]) -> bytearray:
@@ -339,6 +333,50 @@ class TestArm5ElasticAndLiveCsfShadowsStatic(unittest.TestCase):
             p.write_text(json.dumps({"shadow_experts": [0] * 40}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 cfg.read_ep_shadow_layer_budgets(p, num_layers=40, max_shadow_experts=8)
+
+    def test_shadow_profile_path_replacement_is_rejected(self) -> None:
+        cfg = self.config
+        old_budgets = [8] * 10 + [0] * 30
+        new_budgets = [4] * 10 + [0] * 30
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile.json"
+            replacement = Path(tmp) / "replacement.json"
+            profile.write_text(json.dumps({"shadow_experts": old_budgets}), encoding="utf-8")
+            replacement.write_text(json.dumps({"shadow_experts": new_budgets}), encoding="utf-8")
+            original_fdopen = cfg.os.fdopen
+
+            def replace_after_open(fd, mode, *args, **kwargs):
+                stream = original_fdopen(fd, mode, *args, **kwargs)
+                os.replace(replacement, profile)
+                return stream
+
+            with mock.patch.object(cfg.os, "fdopen", side_effect=replace_after_open):
+                with self.assertRaisesRegex(ValueError, "changed while reading"):
+                    cfg.read_ep_shadow_layer_budgets(
+                        profile, num_layers=40, max_shadow_experts=8
+                    )
+            self.assertEqual(
+                cfg.read_ep_shadow_layer_budgets(
+                    profile, num_layers=40, max_shadow_experts=8
+                ),
+                tuple(new_budgets),
+            )
+
+    def test_shadow_profile_snapshot_rejects_non_regular_and_oversized(self) -> None:
+        cfg = self.config
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "profile.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "must be a regular file"):
+                cfg.read_ep_shadow_layer_budgets(fifo, num_layers=40, max_shadow_experts=8)
+
+            oversized = Path(tmp) / "oversized.json"
+            with open(oversized, "wb") as stream:
+                stream.truncate((128 << 20) + 1)
+            with self.assertRaisesRegex(ValueError, "exceeds 128 MiB"):
+                cfg.read_ep_shadow_layer_budgets(
+                    oversized, num_layers=40, max_shadow_experts=8
+                )
 
     def test_container_fields_weights_and_manifest_contract_wiring(self) -> None:
         comp_w = (REPO_ROOT / "hyperflare_recipes/components/weights.py").read_text(encoding="utf-8")

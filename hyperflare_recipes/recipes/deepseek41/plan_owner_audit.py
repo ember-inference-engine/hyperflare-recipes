@@ -6,6 +6,7 @@
 
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
+from types import SimpleNamespace
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -23,6 +24,8 @@ def _tensors(value, path, seen):
         children = value.items()
     elif isinstance(value, (tuple, list, set, frozenset)):
         children = enumerate(value)
+    elif isinstance(value, SimpleNamespace):
+        children = vars(value).items()
     elif is_dataclass(value) and not isinstance(value, type):
         children = ((field.name, getattr(value, field.name)) for field in fields(value))
     else:

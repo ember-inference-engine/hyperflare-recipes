@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import Any, TypeGuard
 
 from . import export_inputs_audit
@@ -223,11 +225,21 @@ def _is_vector(value: object) -> TypeGuard[Sequence[Any]]:
 
 
 def _same_value(left: object, right: object) -> bool:
-    if _is_vector(left) and _is_vector(right):
-        return len(left) == len(right) and all(
-            _same_value(a, b) for a, b in zip(left, right)
-        )
-    return type(left) is type(right) and left == right
+    pending = [(left, right)]
+    seen = set()
+    while pending:
+        a, b = pending.pop()
+        if _is_vector(a) and _is_vector(b):
+            if len(a) != len(b):
+                return False
+            marker = (id(a), id(b))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            pending.extend(zip(a, b))
+        elif type(a) is not type(b) or a != b:
+            return False
+    return True
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -326,7 +338,7 @@ _EXTRA_INTS = {
     "ep_coexec_prefill_max_tokens", "dp_ep_cp_sharded_kv_group_size", "ep_tbo_hetero_recv_tokens",
     "ep_prefill_tbo_min_tokens",
 }
-_EXTRA_BOOLS = {"dp_ep_cp_zigzag", "dp_ep_cp_terminal_prefill", "ep_streaming_bar1", "tiered_moe_offload"}
+_EXTRA_BOOLS = {"dp_ep_cp_zigzag", "dp_ep_cp_terminal_prefill", "ep_ping_pong", "ep_streaming_bar1", "tiered_moe_offload"}
 _KEYS = {key for keys in FLAG_MANIFEST_KEYS.values() for key in keys} | _VECTORS | _EXTRA_INTS | _EXTRA_BOOLS | {
     "ep_shadow_csf_quantization",
 }
@@ -348,6 +360,31 @@ def _key(flag: str) -> str:
         return "tiered_moe_offload"
     name = flag[2:].replace("-", "_")
     return "speculation." + name if "speculation." + name in _KEYS else name
+
+
+def _profile_is_budget_only(path: str) -> bool:
+    """Return whether a --ep-shadow-profile path uses the budget-only shadow_experts schema."""
+    try:
+        payload = json.loads(Path(path).expanduser().read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if (
+        not isinstance(payload, dict)
+        or "shadow_experts" not in payload
+        or not isinstance(payload["shadow_experts"], (list, dict))
+    ):
+        return False
+    if any(key in payload for key in ("counts", "expert_ids", "layers", "rank_expert_ids")):
+        return False
+    for key in payload:
+        if key == "shadow_experts":
+            continue
+        try:
+            int(key)
+        except (TypeError, ValueError):
+            continue
+        return False
+    return True
 
 
 def _scope(key: str) -> str:
@@ -372,7 +409,14 @@ def _scope_name(scope):
     return None
 
 
-def _unwrap(value: Any) -> Any:
+MAX_VALUE_NESTING_DEPTH = 128
+
+
+def _unwrap(value: Any, depth: int = 0) -> Any:
+    if depth > MAX_VALUE_NESTING_DEPTH:
+        raise ValueError(
+            f"preparation value nesting exceeds {MAX_VALUE_NESTING_DEPTH} levels"
+        )
     if not isinstance(value, Mapping):
         return value
     if len(value) != 1:
@@ -380,7 +424,7 @@ def _unwrap(value: Any) -> Any:
     kind, inner = next(iter(value.items()))
     kind = kind.replace("Value", "_value")
     if kind == "list_value" and isinstance(inner, Mapping) and inner.keys() == {"values"} and isinstance(inner["values"], list):
-        return [_unwrap(item) for item in inner["values"]]
+        return [_unwrap(item, depth + 1) for item in inner["values"]]
     if kind in ("uint_value", "int_value") and type(inner) is int and (kind == "int_value" or inner >= 0):
         return inner
     if kind == "float_value" and type(inner) in (float, int) and abs(inner) <= 3.4028234663852886e38:
@@ -412,7 +456,11 @@ def _check_replay_size(tokens, path):
             raise ValueError(f"{path}: exceeds {_MAX_TOTAL_BYTES} total UTF-8 bytes")
 
 
-def _check_list_sizes(value, path):
+def _check_list_sizes(value, path, depth=0):
+    if depth > MAX_VALUE_NESTING_DEPTH:
+        raise ValueError(
+            f"{path}: value nested too deeply (value nesting exceeds {MAX_VALUE_NESTING_DEPTH} levels)"
+        )
     if isinstance(value, dict):
         for key, child in value.items():
             if key in ("list_value", "listValue") and (
@@ -421,13 +469,16 @@ def _check_list_sizes(value, path):
             ):
                 raise ValueError(f"{path}: malformed list value")
             if isinstance(child, (list, dict)):
-                _check_list_sizes(child, path)
+                _check_list_sizes(child, path, depth + 1)
     elif isinstance(value, list):
         if len(value) > _MAX_LIST_VALUES:
             raise ValueError(f"{path}: exceeds {_MAX_LIST_VALUES} list entries")
         for item in value:
             if isinstance(item, (list, dict)):
-                _check_list_sizes(item, path)
+                _check_list_sizes(item, path, depth + 1)
+
+
+_MAX_MANIFEST_DEPTH = MAX_VALUE_NESTING_DEPTH
 
 
 def manifest_values(payload: Mapping[str, Any], issues: list[str]) -> dict[str, Any]:
@@ -445,7 +496,11 @@ def manifest_values(payload: Mapping[str, Any], issues: list[str]) -> dict[str, 
         else:
             values[key] = value
 
-    def collect(source, path):
+    def collect(source, path, depth=0):
+        if depth > _MAX_MANIFEST_DEPTH:
+            raise ValueError(
+                f"{path}: manifest nesting exceeds {_MAX_MANIFEST_DEPTH} levels"
+            )
         if not isinstance(source, Mapping):
             raise ValueError(f"{path}: expected manifest object")
         # Ember renders the resolved topology rather than the recipe's dp_ep
@@ -474,7 +529,7 @@ def manifest_values(payload: Mapping[str, Any], issues: list[str]) -> dict[str, 
             for section, enabled in (("cp_prefill", "dp_ep_cp_prefill"), ("cp_sharded_kv_decode", "dp_ep_cp_sharded_kv_decode")):
                 if section in source:
                     record(enabled, True, path)
-                    collect(source[section], f"{path}.{section}")
+                    collect(source[section], f"{path}.{section}", depth + 1)
                     if world not in (2, 4):
                         issues.append(f"{path}.{section}: requires world size 2 or 4")
                     groups = source[section].get("dp_ep_cp_group_sizes", [])
@@ -516,9 +571,12 @@ def manifest_values(payload: Mapping[str, Any], issues: list[str]) -> dict[str, 
                          "parallelism_ep_shadow", "ep_shadow", "speculation", "draft_quantization"):
                 if value is None and key in ("ep_shadow", "speculation"):
                     continue
-                collect(value, f"{path}.{key}")
+                collect(value, f"{path}.{key}", depth + 1)
 
-    collect(payload, "$")
+    try:
+        collect(payload, "$")
+    except RecursionError as exc:
+        raise ValueError("manifest JSON nested too deeply") from exc
     if not values:
         raise ValueError("no recognized export manifest fields")
     return values
@@ -541,7 +599,12 @@ def check_values(values, argv, issues):
         if requested is not None:
             expected = requested
             if flag == "--ep-shadow-profile":
-                key, expected = "ep_shadow_selection", "profile"
+                key = "ep_shadow_selection"
+                expected = (
+                    "router_correction_bias"
+                    if _profile_is_budget_only(str(requested))
+                    else "profile"
+                )
             elif flag == "--ep-shadow-layer-experts":
                 key = "ep_shadow_layer_experts_preset"
             if key in values and not _same_value(values[key], expected):
@@ -596,6 +659,8 @@ def check_values(values, argv, issues):
                 issues.append(f"{key}: stale DP-EP manifest metadata")
         if values.get("draft_w4a4_mx") is True:
             issues.append("draft_w4a4_mx: requires dp_ep=true")
+    if values.get("ep_ping_pong") is True:
+        issues.append("ep_ping_pong: DeepSeek V4.1 recipe exports ping-pong disabled")
 
     for key in required:
         if key not in values:
@@ -644,6 +709,18 @@ def check_values(values, argv, issues):
     group = values.get("dp_ep_cp_sharded_kv_group_size")
     if group is not None and group not in (2, 4):
         issues.append("dp_ep_cp_sharded_kv_group_size: expected 2 or 4")
+    elif (
+        group is not None
+        and values.get("dp_ep_cp_prefill") is True
+        and values.get("dp_ep_cp_sharded_kv_decode") is True
+        and _is_vector(groups)
+        and all(type(n) is int for n in groups)
+        and group not in groups
+    ):
+        issues.append(
+            f"dp_ep_cp_sharded_kv_group_size: {group} is not declared in "
+            f"dp_ep_cp_group_sizes {list(groups)}"
+        )
     caps = values.get("dp_ep_cp_sharded_kv_capacities")
     lanes = values.get("dp_ep_narrow_max_fleet_concurrency")
     if _is_vector(caps) and type(lanes) is int:
@@ -652,6 +729,55 @@ def check_values(values, argv, issues):
             issues.append(f"dp_ep_cp_sharded_kv_capacities: expected recipe graph buckets {expected}")
         if any(type(n) is int and n > lanes for n in caps):
             issues.append("dp_ep_cp_sharded_kv_capacities: exceeds Ember narrow lane count")
+    schedule = values.get("speculative_schedule", "fused")
+    split_enabled = schedule in ("split", "both")
+    if values.get("packed_grammar_mask") is True and not split_enabled:
+        issues.append("packed_grammar_mask: requires speculative_schedule split or both")
+    split_drafts = values.get("split_speculative_drafts", 0)
+    if type(split_drafts) is int and split_drafts > 0 and not split_enabled:
+        issues.append("split_speculative_drafts: requires speculative_schedule split or both")
+    sa_depth = values.get("sa_extension_depth", 0)
+    if type(sa_depth) is int and sa_depth > 0:
+        if values.get("dp_ep") is not True:
+            issues.append("sa_extension_depth: requires dp_ep=true")
+        if not split_enabled:
+            issues.append("sa_extension_depth: requires speculative_schedule split or both")
+        if sa_depth > 14:
+            issues.append(
+                "sa_extension_depth: exceeds maximum total draft depth 15 with positive draft depth"
+            )
+        elif type(split_drafts) is int and split_drafts > 0 and split_drafts + sa_depth > 15:
+            issues.append(
+                f"split_speculative_drafts + sa_extension_depth ({split_drafts + sa_depth}) "
+                "exceeds maximum total draft depth 15"
+            )
+    vocab_parallel = values.get("speculation.vocabulary_parallel_sampling") is True
+    markov_nvfp4 = values.get("speculation.markov_head_quantization") == "nvfp4"
+    if values.get("dp_ep") is True:
+        if values.get("row_shard_prefill") is True or values.get("row_shard_attention") is True:
+            issues.append("dp_ep cannot accompany row_shard_prefill or row_shard_attention")
+        if vocab_parallel:
+            issues.append("dp_ep cannot accompany speculation.vocabulary_parallel_sampling")
+    prefill_dma = values.get("prefill_dma_codec", "bf16")
+    if (isinstance(prefill_dma, str) and prefill_dma != "bf16"
+            and values.get("dp_ep_narrow_dma_mxfp8") is True):
+        issues.append("prefill_dma_codec compressed modes cannot accompany dp_ep_narrow_dma_mxfp8")
+    if vocab_parallel and markov_nvfp4:
+        issues.append(
+            "speculation.vocabulary_parallel_sampling cannot accompany "
+            "speculation.markov_head_quantization=nvfp4"
+        )
+    if values.get("proposal_probabilities_dtype") == "bfloat16":
+        if markov_nvfp4:
+            issues.append(
+                "proposal_probabilities_dtype=bfloat16 cannot accompany "
+                "speculation.markov_head_quantization=nvfp4"
+            )
+        if vocab_parallel:
+            issues.append(
+                "proposal_probabilities_dtype=bfloat16 cannot accompany "
+                "speculation.vocabulary_parallel_sampling"
+            )
     recv = values.get("ep_hetero_recv_tokens")
     coexec = values.get("ep_coexec_prefill_max_tokens")
     if values.get("dp_ep_coexec_prefill") is True or coexec is not None:
@@ -663,6 +789,10 @@ def check_values(values, argv, issues):
             issues.append("ep_coexec_prefill_max_tokens exceeds ep_hetero_recv_tokens")
     if "dp_ep_tbo_reserve_sms" in required and not (values.get("dp_ep_prefill_tbo") or values.get("dp_ep_verify_tbo")):
         issues.append("dp_ep_tbo_reserve_sms requires prefill or verify TBO")
+    if values.get("dp_ep_narrow_dma_mxfp8") is True and values.get("stream_overlap") is False:
+        issues.append("dp_ep_narrow_dma_mxfp8 requires stream_overlap=true")
+    if values.get("dp_ep_cp_zigzag") is True and values.get("dp_ep_cp_prefill") is not True:
+        issues.append("dp_ep_cp_zigzag requires dp_ep_cp_prefill=true")
     for channel in ("dispatch", "combine"):
         base = values.get(f"ep_{channel}_codec")
         prefill = values.get(f"prefill_ep_{channel}_codec")
@@ -677,7 +807,7 @@ def check_values(values, argv, issues):
 _INSPECT_DEFAULTS = {
     "ep_hetero_recv_tokens": 0, "ep_tbo_hetero_recv_tokens": 0, "ep_prefill_tbo_min_tokens": 0,
     "ep_coexec_prefill_max_tokens": 0, "dp_ep_narrow_max_fleet_concurrency": 0,
-    "ep_shadow_experts": 0, "ep_streaming_bar1": False, "dp_ep_cp_prefill": False,
+    "ep_shadow_experts": 0, "ep_ping_pong": False, "ep_streaming_bar1": False, "dp_ep_cp_prefill": False,
     "dp_ep_cp_sharded_kv_decode": False,
 }
 _INSPECT_KEYS = (*_DP_EP_BASE_KEYS, *_INSPECT_DEFAULTS, "dp_ep_cp_group_sizes", "dp_ep_cp_zigzag",
@@ -738,10 +868,12 @@ def _weight_fields(payload, label):
         if scope not in _SCOPES or (key in _KEYS and scope != _scope(key)):
             raise ValueError(f"{label}.{key}: invalid preparation scope")
         if key == "dp_ep":
+            _check_list_sizes(entry["value"], f"{label}.{key}")
             fields[key] = _unwrap(entry["value"])
             if type(fields[key]) is not bool:
                 raise ValueError(f"{label}.dp_ep: expected boolean")
         elif scope in ("target_weight", "draft_weight"):
+            _check_list_sizes(entry["value"], f"{label}.{key}")
             value = _unwrap(entry["value"])
             if value is None:
                 raise ValueError(f"{label}.{key}: null weight parameter")
@@ -787,11 +919,15 @@ def check_commands(values, commands, issues):
     return ManifestGateResult(tuple(dict.fromkeys(issues)), tuple(active), tuple(required), values.get("dp_ep"))
 
 
-def audit_export_manifest(payload, *, argv=None, num_layers=DEFAULT_NUM_LAYERS) -> ManifestGateResult:
+def audit_export_manifest(
+    payload, *, argv=None, num_layers=DEFAULT_NUM_LAYERS, require_csf_capacities=None,
+) -> ManifestGateResult:
     """Compare the active export flags with preparation fields and audit shadow capacities."""
     issues = []
     values = manifest_values(payload, issues)
-    shadow = audit_shadow_manifest(values, num_layers=num_layers)
+    shadow = audit_shadow_manifest(
+        values, num_layers=num_layers, require_csf_capacities=require_csf_capacities,
+    )
     issues.extend(shadow.issues)
     commands = list(recorded_commands(payload))
     if argv is not None:

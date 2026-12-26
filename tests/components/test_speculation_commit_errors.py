@@ -192,6 +192,52 @@ def test_invalid_distribution_with_independent_framing_violation_reports_invalid
     assert completion.records[0, 1, 5:7].tolist() == [ERROR, INVALID_SPECULATION]
 
 
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("detail", [0, 2, 4, 32, 64, 128, 12])
+def test_invalid_distribution_encodes_optional_error_detail_subcode(functional, detail):
+    state, acceptance, inputs, completion, rng, commit, limits = _commit_fixture(
+        width=4, token_limit=3, functional=functional
+    )
+    acceptance.token_ids.fill_(-1)
+    acceptance.proposed_count.zero_()
+    acceptance.accepted_drafts.zero_()
+    acceptance.offered_drafts.fill_(2)
+    acceptance.valid.fill_(False)
+    acceptance.rng_increment.zero_()
+    acceptance.error_detail = torch.tensor([detail], dtype=torch.int32)
+
+    result = (
+        commit(torch.zeros((1, 4, 32)), acceptance=acceptance, inputs=inputs, token_limits=limits)
+        if functional
+        else commit()
+    )
+
+    expected_error = INVALID_DISTRIBUTION if detail == 0 else ((detail << 8) | INVALID_DISTRIBUTION)
+    assert result.emitted_count.tolist() == [0]
+    assert state.status[1].item() == ERROR
+    assert state.error_code[1].item() == expected_error
+    assert completion.records[0, 1, 5:7].tolist() == [ERROR, expected_error]
+    assert rng.target_offset[1].item() == 24
+
+
+def test_framing_violation_still_reports_invalid_speculation_when_error_detail_present():
+    state, acceptance, inputs, completion, _, commit, _ = _commit_fixture(width=4, token_limit=0)
+    acceptance.token_ids.fill_(-1)
+    acceptance.proposed_count.zero_()
+    acceptance.accepted_drafts.zero_()
+    acceptance.offered_drafts.zero_()
+    acceptance.valid.fill_(False)
+    acceptance.rng_increment.zero_()
+    acceptance.error_detail = torch.tensor([1], dtype=torch.int32)
+
+    commit()
+
+    assert commit.emitted_count.tolist() == [0]
+    assert state.status[1].item() == ERROR
+    assert state.error_code[1].item() == INVALID_SPECULATION
+    assert completion.records[0, 1, 5:7].tolist() == [ERROR, INVALID_SPECULATION]
+
+
 def test_logprobs_requested_short_circuits_during_dynamo_compile_and_proxy_tracing():
     from torch.fx.experimental.proxy_tensor import make_fx
 

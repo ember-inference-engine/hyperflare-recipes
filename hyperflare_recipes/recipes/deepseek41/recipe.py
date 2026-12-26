@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 import hashlib
+import json
+import os
 from pathlib import Path
 import shlex
+import stat
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, ClassVar
 
@@ -45,6 +48,7 @@ from .config import (
     DP_EP_VERIFY_TBO_MIN_TOKENS,
     EP_MAX_LOCAL_TOKENS,
     TEXT_GEOMETRY,
+    _parse_ep_shadow_layer_budgets,
     _split_packed_shapes,
     block_scaled_proposal_probabilities_enabled,
     dp_ep_collective_bytes,
@@ -55,6 +59,7 @@ from .config import (
     dp_ep_shadow_experts_bytes,
     MAX_ELASTIC_EP_SHADOW_EXPERTS,
     MAX_EP_SHADOW_EXPERTS,
+    ep_shadow_profile_is_budget_only_profile,
     read_ep_shadow_layer_budgets,
     draft_ep_max_local_tokens,
     narrow_batch_capacities,
@@ -68,7 +73,158 @@ from .shadow_presets import PRESET_NAMES, preset_layer_budgets, preset_profile_s
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
+_MAX_EP_SHADOW_PROFILE_BYTES = 128 << 20
+_MAX_DFLY2_CONFIG_BYTES = 128 << 20
 _DS41_WORLD_SIZES = (1, 2, 3, 4, 6, 8)
+MAX_EP_SHADOW_PROFILE_BYTES = 128 << 20
+
+
+def _read_ep_shadow_profile_snapshot(path: Path) -> bytes:
+    """Read one regular or stable-symlink ``--ep-shadow-profile`` file as a bounded snapshot."""
+    path = Path(path)
+    base_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        entry_before = os.lstat(path)
+        is_symlink = stat.S_ISLNK(entry_before.st_mode)
+        if is_symlink:
+            target_before = os.stat(path)
+            if not stat.S_ISREG(target_before.st_mode):
+                raise ValueError(
+                    f"--ep-shadow-profile file must be a regular file at {path}"
+                )
+            expected_before = (
+                target_before.st_dev,
+                target_before.st_ino,
+                target_before.st_size,
+                target_before.st_mtime_ns,
+                target_before.st_ctime_ns,
+            )
+            flags = base_flags
+        elif stat.S_ISREG(entry_before.st_mode):
+            expected_before = (
+                entry_before.st_dev,
+                entry_before.st_ino,
+                entry_before.st_size,
+                entry_before.st_mtime_ns,
+                entry_before.st_ctime_ns,
+            )
+            flags = base_flags | getattr(os, "O_NOFOLLOW", 0)
+        else:
+            raise ValueError(
+                f"--ep-shadow-profile file must be a regular file at {path}"
+            )
+        entry_identity = (
+            entry_before.st_dev,
+            entry_before.st_ino,
+            entry_before.st_size,
+            entry_before.st_mtime_ns,
+            entry_before.st_ctime_ns,
+        )
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise ValueError(f"--ep-shadow-profile file does not exist: {path}") from None
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file cannot be read at {path}: {exc}"
+        ) from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(
+                f"--ep-shadow-profile file must be a regular file at {path}"
+            )
+        if before.st_size > MAX_EP_SHADOW_PROFILE_BYTES:
+            raise ValueError(
+                f"--ep-shadow-profile file exceeds 128 MiB at {path}"
+            )
+        identity = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        if identity != expected_before:
+            raise ValueError(
+                f"--ep-shadow-profile file changed while reading at {path}"
+            )
+        chunks = []
+        remaining = before.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size or identity != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ):
+        raise ValueError(
+            f"--ep-shadow-profile file changed while reading at {path}"
+        )
+    try:
+        target_after = os.stat(path)
+        entry_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file changed while reading at {path}: {exc}"
+        ) from exc
+    if not stat.S_ISREG(target_after.st_mode) or identity != (
+        target_after.st_dev,
+        target_after.st_ino,
+        target_after.st_size,
+        target_after.st_mtime_ns,
+        target_after.st_ctime_ns,
+    ):
+        raise ValueError(
+            f"--ep-shadow-profile file changed while reading at {path}"
+        )
+    if is_symlink:
+        if not stat.S_ISLNK(entry_after.st_mode) or entry_identity != (
+            entry_after.st_dev,
+            entry_after.st_ino,
+            entry_after.st_size,
+            entry_after.st_mtime_ns,
+            entry_after.st_ctime_ns,
+        ):
+            raise ValueError(
+                f"--ep-shadow-profile file changed while reading at {path}"
+            )
+        try:
+            target_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(
+                f"--ep-shadow-profile file changed while reading at {path}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(target_final.st_mode) or identity != (
+            target_final.st_dev,
+            target_final.st_ino,
+            target_final.st_size,
+            target_final.st_mtime_ns,
+            target_final.st_ctime_ns,
+        ):
+            raise ValueError(
+                f"--ep-shadow-profile file changed while reading at {path}"
+            )
+    elif not stat.S_ISREG(entry_after.st_mode) or identity != (
+        entry_after.st_dev,
+        entry_after.st_ino,
+        entry_after.st_size,
+        entry_after.st_mtime_ns,
+        entry_after.st_ctime_ns,
+    ):
+        raise ValueError(
+            f"--ep-shadow-profile file changed while reading at {path}"
+        )
+    return raw
 
 
 def _rank_costs_table(
@@ -111,6 +267,130 @@ def _normalize_ep_shadow_layer_budgets(
     if layer_shadow_experts is None:
         return None
     return tuple(int(value) for value in layer_shadow_experts)
+
+
+def _stat_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_ep_shadow_layer_budgets_snapshot(
+    path: Path,
+    *,
+    num_layers: int,
+    max_shadow_experts: int,
+) -> tuple[int, ...] | None:
+    """Read per-layer shadow budgets from one bounded, non-blocking regular-file snapshot."""
+    try:
+        lstat_before = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file does not exist or is not a regular file: {path}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file cannot be read at {path}: {exc}"
+        ) from exc
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"--ep-shadow-profile must be a regular file: {path}")
+    symlink_entry = stat.S_ISLNK(lstat_before.st_mode)
+    if symlink_entry:
+        try:
+            target_before = os.stat(path)
+        except FileNotFoundError as exc:
+            raise ValueError(
+                f"--ep-shadow-profile file does not exist or is not a regular file: {path}"
+            ) from exc
+        except OSError as exc:
+            raise ValueError(
+                f"--ep-shadow-profile file cannot be read at {path}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(target_before.st_mode):
+            raise ValueError(f"--ep-shadow-profile must be a regular file: {path}")
+    else:
+        target_before = lstat_before
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if not symlink_entry:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file does not exist or is not a regular file: {path}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file cannot be read at {path}: {exc}"
+        ) from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"--ep-shadow-profile must be a regular file: {path}")
+        if _stat_identity(before) != _stat_identity(target_before):
+            raise ValueError(f"--ep-shadow-profile changed while reading: {path}")
+        if before.st_size > _MAX_EP_SHADOW_PROFILE_BYTES:
+            raise ValueError(
+                f"--ep-shadow-profile exceeds {_MAX_EP_SHADOW_PROFILE_BYTES} bytes at {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_EP_SHADOW_PROFILE_BYTES:
+            try:
+                chunk = os.read(fd, min(1 << 20, _MAX_EP_SHADOW_PROFILE_BYTES + 1 - total))
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_EP_SHADOW_PROFILE_BYTES:
+                raise ValueError(
+                    f"--ep-shadow-profile exceeds {_MAX_EP_SHADOW_PROFILE_BYTES} bytes at {path}"
+                )
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or _stat_identity(before) != _stat_identity(after)
+            or total != before.st_size
+        ):
+            raise ValueError(f"--ep-shadow-profile changed while reading: {path}")
+        snapshot_identity = _stat_identity(before)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        target_after = os.stat(path)
+        entry_after = os.lstat(path)
+        if symlink_entry:
+            target_final = os.stat(path)
+    except OSError as exc:
+        raise ValueError(f"--ep-shadow-profile changed while reading: {path}") from exc
+    if not stat.S_ISREG(target_after.st_mode) or _stat_identity(target_after) != snapshot_identity:
+        raise ValueError(f"--ep-shadow-profile changed while reading: {path}")
+    if symlink_entry:
+        if (
+            not stat.S_ISLNK(entry_after.st_mode)
+            or (entry_after.st_mode, *_stat_identity(entry_after))
+            != (lstat_before.st_mode, *_stat_identity(lstat_before))
+        ):
+            raise ValueError(f"--ep-shadow-profile changed while reading: {path}")
+        if not stat.S_ISREG(target_final.st_mode) or _stat_identity(target_final) != snapshot_identity:
+            raise ValueError(f"--ep-shadow-profile changed while reading: {path}")
+    elif not stat.S_ISREG(entry_after.st_mode) or _stat_identity(entry_after) != snapshot_identity:
+        raise ValueError(f"--ep-shadow-profile changed while reading: {path}")
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid --ep-shadow-profile JSON at {path}: {exc}") from exc
+    return _parse_ep_shadow_layer_budgets(
+        payload,
+        num_layers=num_layers,
+        max_shadow_experts=max_shadow_experts,
+        path=path,
+    )
 
 
 def _checkpoint_cache_identity(checkpoint: Any) -> tuple[str, str] | None:
@@ -158,15 +438,14 @@ def _plan_ep_shadow_layer_budgets(plan: Any) -> tuple[int, ...] | None:
         return None
     profile_path = Path(profile).expanduser()
     if not profile_path.is_file():
-        return None
-    try:
-        budgets = read_ep_shadow_layer_budgets(
-            profile_path,
-            num_layers=int(TEXT_GEOMETRY["num_hidden_layers"]),
-            max_shadow_experts=int(shadow_experts),
+        raise ValueError(
+            f"--ep-shadow-profile file does not exist or is not a regular file: {profile_path}"
         )
-    except (OSError, ValueError):
-        return None
+    budgets = read_ep_shadow_layer_budgets(
+        profile_path,
+        num_layers=int(TEXT_GEOMETRY["num_hidden_layers"]),
+        max_shadow_experts=int(shadow_experts),
+    )
     return _normalize_ep_shadow_layer_budgets(budgets)
 
 
@@ -279,19 +558,61 @@ def _resolve_ep_shadow_csf_metadata(
     repo = getattr(checkpoint, "repository", None)
     if isinstance(repo, str) and repo:
         repo_path = Path(repo).expanduser()
-        if repo_path.is_dir():
-            inspected = inspect_checkpoint_csf_shadow_metadata(repo_path)
-            if inspected is not None:
-                return inspected
+        try:
+            repo_info = os.lstat(repo_path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError(f"cannot inspect local checkpoint repository {repo_path}: {exc}") from exc
+        if stat.S_ISLNK(repo_info.st_mode):
+            try:
+                repo_info = repo_path.stat()
+            except FileNotFoundError as exc:
+                raise ValueError(f"local checkpoint repository symlink is dangling: {repo_path}") from exc
+            except OSError as exc:
+                raise ValueError(f"cannot inspect local checkpoint repository {repo_path}: {exc}") from exc
+        if not stat.S_ISDIR(repo_info.st_mode):
+            raise ValueError(f"local checkpoint repository path is not a directory: {repo_path}")
+        inspected = inspect_checkpoint_csf_shadow_metadata(repo_path)
+        if inspected is not None:
+            return inspected
     return None
 
 
 _DP_EP_STATUS_LABEL = "DP-Attn + EP-MoE"
 
 
+def _validate_local_dfly2_config(local: Path) -> None:
+    config_path = local / "config.json"
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(config_path, flags)
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"local DFly2 config.json is missing or not a regular file: {config_path}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            f"local DFly2 config.json cannot be read at {config_path}: {exc}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(
+                f"local DFly2 config.json must be a regular file: {config_path}"
+            )
+        if info.st_size > _MAX_DFLY2_CONFIG_BYTES:
+            raise ValueError(
+                f"local DFly2 config.json exceeds {_MAX_DFLY2_CONFIG_BYTES} bytes: {config_path}"
+            )
+    finally:
+        os.close(fd)
+
+
 def _resolve_dfly2_checkpoint(snapshot, plan):
     local = Path(snapshot) / "dfly2"
-    if (local / "config.json").is_file():
+    if os.path.lexists(local):
+        _validate_local_dfly2_config(local)
         return str(local)
     from huggingface_hub import snapshot_download
 
@@ -736,8 +1057,10 @@ class DeepSeek41Parameters(RecipeParameters):
         min_value=78,
         max_value=DP_EP_VERIFY_TBO_MIN_TOKENS,
         scope=ParameterScope.NONE,
-        help="minimum wide decode/verify graph tokens for --dp-ep-verify-tbo (78..627, default 627);"
-             " lowering this also limits single-strip heterogeneous waves below this floor",
+        help="minimum wide decode/verify graph tokens for --dp-ep-verify-tbo (78..627, default 627;"
+             " when enabled at the default floor 627 it is capped to the largest actual wide"
+             " speculation graph envelope down to 78); lowering this also limits single-strip"
+             " heterogeneous waves below this floor",
         status_label=lambda v: f"DP-EP verify TBO>={v}" if v != DP_EP_VERIFY_TBO_MIN_TOKENS else None,
         in_dict=False,
     )
@@ -824,8 +1147,9 @@ class DeepSeek41Parameters(RecipeParameters):
         metavar="PATH",
         scope=ParameterScope.NONE,
         help="optional JSON profile of per-layer expert routing counts or remote expert IDs used"
-             " with --ep-shadow-experts (defaults to ranking remote experts by checkpoint router"
-             " correction bias); requires --dp-ep and --ep-shadow-experts > 0",
+             " with --ep-shadow-experts, or a budget-only profile with only a top-level"
+             " shadow_experts per-layer slot budget list/dict (routing then falls back to"
+             " checkpoint router correction bias); requires --dp-ep and --ep-shadow-experts > 0",
         status_label=lambda v: "EP shadow profile" if v else None,
         in_dict=False,
     )
@@ -945,15 +1269,18 @@ class DeepSeek41Parameters(RecipeParameters):
         profile_budgets: tuple[int, ...] | None = None
         if self.ep_shadow_profile is not None:
             profile_path = Path(self.ep_shadow_profile).expanduser()
-            if not profile_path.is_file():
-                if fail_if_missing:
-                    raise UsageError(f"--ep-shadow-profile file does not exist: {profile_path}")
-            else:
-                profile_budgets = read_ep_shadow_layer_budgets(
+            try:
+                profile_budgets = _read_ep_shadow_layer_budgets_snapshot(
                     profile_path,
                     num_layers=int(TEXT_GEOMETRY["num_hidden_layers"]),
                     max_shadow_experts=self.ep_shadow_experts,
                 )
+            except ValueError:
+                if fail_if_missing and not os.path.lexists(profile_path):
+                    raise UsageError(
+                        f"--ep-shadow-profile file does not exist: {profile_path}"
+                    ) from None
+                raise
         if self.ep_shadow_layer_experts is not None:
             if profile_budgets is not None:
                 raise ValueError(
@@ -1481,6 +1808,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if "--dp-ep-verify-tbo-min-tokens" in context.explicit_flags:
+            object.__setattr__(self, "_dp_ep_verify_tbo_min_tokens_explicit", True)
         if self.prefill_dma_codec != "bf16" and not self._pcie_dma_supports_wire_codec(
             prefill_dma_wire_mode(self.prefill_dma_codec)
         ):
@@ -2067,6 +2396,38 @@ class DeepSeek41Parameters(RecipeParameters):
         )
         return max(self.prefill_chunk, packed_prefill_max), decode_tokens, ep_hetero_local
 
+    def effective_dp_ep_verify_tbo_min_tokens(self, world_size: int | None = None) -> int:
+        """Return the effective verify-TBO two-strip token floor for this catalog.
+
+        When ``--dp-ep-verify-tbo`` is enabled and the user leaves
+        ``--dp-ep-verify-tbo-min-tokens`` at its default ``627``, a speculative catalog
+        whose largest wide decode/verify graph is below 627 would otherwise never
+        activate two-strip overlap. Cap that default floor to the largest actual
+        decode/verify catalog envelope (at least 78) so the top wide graph rung can
+        split; an explicitly supplied floor (including explicit ``627``), disabled
+        verify TBO, disabled stream overlap, and non-speculative catalogs retain the
+        configured floor unchanged.
+        """
+        configured = self.dp_ep_verify_tbo_min_tokens
+        overlap_enabled = getattr(getattr(self, "stream_overlap", None), "enabled", True)
+        if (
+            not self.dp_ep_verify_tbo
+            or configured != DP_EP_VERIFY_TBO_MIN_TOKENS
+            or getattr(self, "_dp_ep_verify_tbo_min_tokens_explicit", False)
+            or not overlap_enabled
+        ):
+            return configured
+        speculation = getattr(self, "speculation", None)
+        if speculation is None:
+            return configured
+        widths = getattr(speculation, "widths", ())
+        if not widths or max(widths) <= 1:
+            return configured
+        _, decode_tokens, _ = self._ep_token_envelopes(world_size)
+        if not isinstance(decode_tokens, int) or decode_tokens < 78:
+            return configured
+        return min(configured, decode_tokens)
+
     def effective_ep_slab_max_local_tokens(self, world_size: int | None = None) -> int:
         """Per-rank primary IPC slab local token capacity for DP-EP MoE All-to-All.
 
@@ -2079,6 +2440,12 @@ class DeepSeek41Parameters(RecipeParameters):
         if not self.dp_ep:
             return 0
         max_prefill_tokens, decode_tokens, ep_hetero_local = self._ep_token_envelopes(world_size)
+        floor_method = getattr(self, "effective_dp_ep_verify_tbo_min_tokens", None)
+        verify_tbo_floor = (
+            int(floor_method(world_size))
+            if callable(floor_method)
+            else int(self.dp_ep_verify_tbo_min_tokens)
+        )
         overlap_enabled = bool(self.stream_overlap.enabled)
         if not (overlap_enabled and (self.dp_ep_prefill_tbo or self.dp_ep_verify_tbo)):
             return min(
@@ -2094,8 +2461,8 @@ class DeepSeek41Parameters(RecipeParameters):
             prefill_strip_max = max(max_prefill_tokens // 2, min(max_prefill_tokens, 1023))
         else:
             prefill_strip_max = max_prefill_tokens
-        if self.dp_ep_verify_tbo and decode_tokens >= self.dp_ep_verify_tbo_min_tokens:
-            verify_strip_max = max((decode_tokens + 1) // 2, self.dp_ep_verify_tbo_min_tokens - 1)
+        if self.dp_ep_verify_tbo and decode_tokens >= verify_tbo_floor:
+            verify_strip_max = max((decode_tokens + 1) // 2, verify_tbo_floor - 1)
         else:
             verify_strip_max = decode_tokens
         single_strip_max = max(prefill_strip_max, verify_strip_max)
@@ -2116,6 +2483,12 @@ class DeepSeek41Parameters(RecipeParameters):
         if not (self.dp_ep_prefill_tbo or self.dp_ep_verify_tbo):
             return 0
         max_prefill_tokens, decode_tokens, _ = self._ep_token_envelopes(world_size)
+        floor_method = getattr(self, "effective_dp_ep_verify_tbo_min_tokens", None)
+        verify_tbo_floor = (
+            int(floor_method(world_size))
+            if callable(floor_method)
+            else int(self.dp_ep_verify_tbo_min_tokens)
+        )
         prefill_tbo_cap = (
             max_prefill_tokens // 2
             if (self.dp_ep_prefill_tbo and max_prefill_tokens >= 1024 and max_prefill_tokens % 2 == 0)
@@ -2123,7 +2496,7 @@ class DeepSeek41Parameters(RecipeParameters):
         )
         verify_tbo_cap = (
             (decode_tokens + 1) // 2
-            if (self.dp_ep_verify_tbo and decode_tokens >= self.dp_ep_verify_tbo_min_tokens)
+            if (self.dp_ep_verify_tbo and decode_tokens >= verify_tbo_floor)
             else 0
         )
         return min(max(prefill_tbo_cap, verify_tbo_cap), EP_MAX_LOCAL_TOKENS)
@@ -2167,14 +2540,20 @@ class DeepSeek41Parameters(RecipeParameters):
             return 0
         if self.stream_overlap.enabled and (self.dp_ep_prefill_tbo or self.dp_ep_verify_tbo):
             max_prefill_tokens, decode_tokens, _ = self._ep_token_envelopes(world_size)
+            floor_method = getattr(self, "effective_dp_ep_verify_tbo_min_tokens", None)
+            verify_tbo_floor = (
+                int(floor_method(world_size))
+                if callable(floor_method)
+                else int(self.dp_ep_verify_tbo_min_tokens)
+            )
             if (
                 self.dp_ep_prefill_tbo
                 and max_prefill_tokens >= 1024
                 and max_prefill_tokens % 2 == 0
             ):
                 cap = min(cap, 1023)
-            if self.dp_ep_verify_tbo and decode_tokens >= self.dp_ep_verify_tbo_min_tokens:
-                cap = min(cap, self.dp_ep_verify_tbo_min_tokens - 1)
+            if self.dp_ep_verify_tbo and decode_tokens >= verify_tbo_floor:
+                cap = min(cap, verify_tbo_floor - 1)
         return cap
 
     def effective_ep_hetero_peer_max_tokens(self, world_size: int | None = None) -> int:
@@ -2397,11 +2776,12 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("dp_ep_prefill_tbo", ParameterScope.DEPLOYMENT, True))
         if self.dp_ep_verify_tbo:
             entries.append(("dp_ep_verify_tbo", ParameterScope.DEPLOYMENT, True))
-            if self.dp_ep_verify_tbo_min_tokens != DP_EP_VERIFY_TBO_MIN_TOKENS:
+            verify_tbo_min_tokens = self.effective_dp_ep_verify_tbo_min_tokens(world_size)
+            if verify_tbo_min_tokens != DP_EP_VERIFY_TBO_MIN_TOKENS:
                 entries.append((
                     "dp_ep_verify_tbo_min_tokens",
                     ParameterScope.DEPLOYMENT,
-                    self.dp_ep_verify_tbo_min_tokens,
+                    verify_tbo_min_tokens,
                 ))
         if self.dp_ep_tbo_reserve_sms != 8:
             entries.append((
@@ -2458,16 +2838,23 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append((
                 "ep_shadow_selection",
                 ParameterScope.TARGET_WEIGHT,
-                "profile" if self.ep_shadow_profile is not None else "router_correction_bias",
+                (
+                    "router_correction_bias"
+                    if self.ep_shadow_profile is None
+                    or ep_shadow_profile_is_budget_only_profile(self.ep_shadow_profile)
+                    else "profile"
+                ),
             ))
             if self.ep_shadow_profile is not None:
                 profile_path = Path(self.ep_shadow_profile).expanduser()
-                if not profile_path.is_file():
-                    raise UsageError(f"--ep-shadow-profile file does not exist: {profile_path}")
+                try:
+                    profile_bytes = _read_ep_shadow_profile_snapshot(profile_path)
+                except ValueError as exc:
+                    raise UsageError(str(exc)) from exc
                 entries.append((
                     "ep_shadow_profile_sha256",
                     ParameterScope.TARGET_WEIGHT,
-                    hashlib.sha256(profile_path.read_bytes()).hexdigest(),
+                    hashlib.sha256(profile_bytes).hexdigest(),
                 ))
             elif self.ep_shadow_layer_experts is not None:
                 entries.append((
@@ -2487,6 +2874,12 @@ class DeepSeek41Parameters(RecipeParameters):
             if self.ep_shadow_profile is not None or self.ep_shadow_layer_experts is not None:
                 try:
                     budgets = self._ep_shadow_layer_budgets(fail_if_missing=True)
+                    if self.ep_shadow_profile is not None and (
+                        _read_ep_shadow_profile_snapshot(profile_path) != profile_bytes
+                    ):
+                        raise ValueError(
+                            f"--ep-shadow-profile file changed while reading: {profile_path}"
+                        )
                 except ValueError as exc:
                     raise UsageError(str(exc)) from exc
                 if budgets is not None:

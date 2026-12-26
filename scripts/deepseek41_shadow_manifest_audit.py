@@ -18,9 +18,11 @@ from __future__ import annotations
 import argparse
 import gzip
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import zlib
 
@@ -45,21 +47,71 @@ def _load_audit_module():
 _audit = _load_audit_module()
 
 
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _path_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (info.st_mode, *_stat_identity(info))
+
+
 def _read_bytes(path: Path, *, metadata=False):
-    with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
+    try:
+        lstat_before = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: input cannot be read: {exc}") from exc
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"{path}: input must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{path}: input cannot be read: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: input must be a regular file")
+        size = before.st_size
         if size > MAX_INPUT_BYTES:
             raise ValueError(f"{path}: input exceeds 128 MiB")
-        if metadata and path.suffix == ".gz":
-            with gzip.GzipFile(fileobj=stream, mode="rb") as compressed:
-                data = compressed.read(MAX_INPUT_BYTES + 1)
-            if len(data) > MAX_INPUT_BYTES:
-                raise ValueError(f"{path}: expanded metadata exceeds 128 MiB")
-        else:
-            data = stream.read(size + 1)
-            if len(data) != size:
-                raise ValueError(f"{path}: input size changed while reading")
-        return data
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(size + 1)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"{path}: input cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != size or _stat_identity(before) != _stat_identity(after):
+        raise ValueError(f"{path}: input size changed while reading")
+    try:
+        stat_after = os.stat(path)
+        lstat_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: input size changed while reading: {exc}") from exc
+    if not stat.S_ISREG(stat_after.st_mode) or _stat_identity(stat_after) != _stat_identity(before):
+        raise ValueError(f"{path}: input size changed while reading")
+    if _path_identity(lstat_after) != _path_identity(lstat_before):
+        raise ValueError(f"{path}: input size changed while reading")
+    if stat.S_ISREG(lstat_before.st_mode) and _stat_identity(lstat_before) != _stat_identity(before):
+        raise ValueError(f"{path}: input size changed while reading")
+    if stat.S_ISLNK(lstat_before.st_mode):
+        try:
+            stat_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"{path}: input size changed while reading: {exc}") from exc
+        if (
+            not stat.S_ISREG(stat_final.st_mode)
+            or _stat_identity(stat_final) != _stat_identity(before)
+        ):
+            raise ValueError(f"{path}: input size changed while reading")
+    if metadata and path.suffix == ".gz":
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as compressed:
+            data = compressed.read(MAX_INPUT_BYTES + 1)
+        if len(data) > MAX_INPUT_BYTES:
+            raise ValueError(f"{path}: expanded metadata exceeds 128 MiB")
+    else:
+        data = raw
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:

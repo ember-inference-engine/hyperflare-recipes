@@ -96,9 +96,13 @@ class Inputs:
         a["active_width"].fill_(pages * page_size)
         if a["candidate_indices"] is not None:
             width = a["candidate_indices"].shape[1]
+            cand_block_size = int(getattr(caps, "candidate_block_size", 1))
+            total_units = (pages * page_size) // cand_block_size
             candidates = torch.arange(width, dtype=torch.int32, device=device)
-            a["candidate_indices"].copy_(torch.where(candidates < pages * page_size, candidates, -1)[None])
-            a["candidate_lengths"].fill_(min(width, pages * page_size))
+            a["candidate_indices"].copy_(
+                torch.where(candidates < total_units, candidates, -1)[None]
+            )
+            a["candidate_lengths"].fill_(min(width, total_units))
         self.producers = tuple(partial(a["cache_lengths"].fill_, length)
                                for length in sorted({min(512, pages * page_size), pages * page_size}))
         self.producers[-1]()
@@ -130,10 +134,14 @@ class Inputs:
 
 
 def acquire_inputs(state, arguments, session):
-    key = tuple((name, None if value is None else
-        (value.shape if name != "index_k_cache" else value.shape[1:],
-         tuple(value.stride()), value.dtype, value.device))
-        for name, value in arguments.items())
+    cand_block_size = int(getattr(state.caps, "candidate_block_size", 1))
+    key = (
+        cand_block_size,
+        tuple((name, None if value is None else
+            (value.shape if name != "index_k_cache" else value.shape[1:],
+             tuple(value.stride()), value.dtype, value.device))
+            for name, value in arguments.items()),
+    )
     return benchmark_resource(session, ("mxfp4_indexer", key), lambda: Inputs(state, arguments))
 
 

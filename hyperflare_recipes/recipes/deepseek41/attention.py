@@ -43,6 +43,7 @@ from hyperflare_recipes.components.linear import (
 from hyperflare_recipes.components.mla_norm_quant import PreparedMLANormQuant
 from hyperflare_recipes.components.mxfp4_indexer import (
     PreparedMXFP4Indexer,
+    supports_compact_block_candidates,
     supports_mxfp4_query_start_loc,
     supports_mxfp4_request_ids,
     supports_wide_mxfp4_indexer,
@@ -114,11 +115,33 @@ class CompressionGeometry:
     position: torch.Tensor
 
 
+def _selector_request_ids(metadata):
+    """Clamp metadata request rows to the request table in int32 once per forward."""
+    page_table = getattr(metadata, "page_table", None)
+    if page_table is None or page_table.shape[0] < 1:
+        return None
+    return metadata.requests.clamp(0, page_table.shape[0] - 1).to(torch.int32).contiguous()
+
+
+def _resolve_selector_request_ids(metadata, request_ids, shard_inputs, rank_rows, total_rows):
+    """Use the shared per-forward int32 request ids when the full mapping applies."""
+    if (request_ids is not None and shard_inputs is None and rank_rows is None
+            and request_ids.shape[0] >= total_rows):
+        return request_ids[:total_rows]
+    req_source = (
+        shard_inputs.requests
+        if shard_inputs is not None and shard_inputs.requests is not None
+        else (metadata.requests if rank_rows is None else rank_rows(metadata.requests))
+    )[:total_rows]
+    return req_source.clamp(0, metadata.page_table.shape[0] - 1).to(torch.int32).contiguous()
+
+
 @dataclass(frozen=True)
 class AttentionGeometry(WindowIndices):
     position: torch.Tensor
     ratios: dict
     angles: dict = None
+    selector_request_ids: torch.Tensor | None = None
 
     def compressed(self, ratio):
         return self.ratios[ratio]
@@ -154,6 +177,7 @@ class AttentionIndices(PreparedWindowIndices):
         self.angles = {}
         self.token_offsets = persistent_copy(torch.arange(tokens, dtype=torch.int64, device=metadata.positions.device))
         record_numeric_tensor(self.token_offsets)
+        self.need_selector_request_ids = False
 
     def rotary_angles(self, rotary, *, compressed, ratio=0):
         if rotary is None:
@@ -222,7 +246,11 @@ class AttentionIndices(PreparedWindowIndices):
                 for ratio, vals in ratio_raw.items()
             }
             return AttentionGeometry(w_slots, w_indices, w_lengths,
-                                     self.window_page_size, position, ratios, angles)
+                                     self.window_page_size, position, ratios, angles,
+                                     selector_request_ids=(
+                                         _selector_request_ids(metadata)
+                                         if self.need_selector_request_ids else None
+                                     ))
 
         window = super().__call__(metadata, visible=visible, replay_start=replay_start)
         m = metadata
@@ -268,7 +296,11 @@ class AttentionIndices(PreparedWindowIndices):
                 computed_ops[op_id] = operation(position if key[1] == 0 else ratios[key[1]].position)
             angles[key] = computed_ops[op_id]
         return AttentionGeometry(window.window_slots, window.window_indices, window.window_lengths,
-                                 window.window_page_size, position, ratios, angles)
+                                 window.window_page_size, position, ratios, angles,
+                                 selector_request_ids=(
+                                     _selector_request_ids(m)
+                                     if self.need_selector_request_ids else None
+                                 ))
 
 
 @lru_cache(maxsize=16)
@@ -471,6 +503,18 @@ def _index_norm_and_rotate(keys_raw, kw, latent, angles, eps, slots=None):
 
 @dataclass(frozen=True)
 class AttentionScratch:
+    ATTENTION_INDEXER_ROLES = frozenset(
+        {
+            "attn.selected",
+            "attn.candidates",
+            "attn.candidate_counts",
+            "attn.index_query",
+            "attn.index_weights",
+            "attn.index_keys",
+            "attn.normalized_keys",
+        }
+    )
+
     projected: torch.Tensor
     query_low: torch.Tensor
     query: torch.Tensor
@@ -497,6 +541,14 @@ class AttentionScratch:
             rows, candidates, heads = shard_rows, min(candidate_tokens, shard_rows), 64
         else:
             rows, candidates, heads = tokens, candidate_tokens, (last - first) * 8
+        try:
+            from hyperflare_recipes.components.mxfp4_indexer import (
+                mxfp4_candidate_buffer_width,
+            )
+
+            candidate_width = mxfp4_candidate_buffer_width()
+        except ImportError:
+            candidate_width = 16384
         return (
             ("attn.projected", (rows, 1792), torch.bfloat16, None),
             ("attn.query_low", (rows, 1280), torch.bfloat16, None),
@@ -505,7 +557,7 @@ class AttentionScratch:
             ("attn.attended", (rows, heads, 512), torch.bfloat16, None),
             ("attn.output", (rows, 5120), torch.bfloat16, None),
             ("attn.selected", (rows, 512), torch.int32, -1),
-            ("attn.candidates", (candidates, 16384), torch.int32, -1),
+            ("attn.candidates", (candidates, candidate_width), torch.int32, -1),
             ("attn.candidate_counts", (candidates,), torch.int32, None),
             ("attn.index_query", (rows, 32, 128), torch.bfloat16, None),
             ("attn.index_weights", (rows, 32), torch.bfloat16, None),
@@ -515,10 +567,46 @@ class AttentionScratch:
 
     @classmethod
     def allocate(cls, tokens, world, device, *, candidate_tokens=None, shard_rows=None, examples=None,
-                 overlay_allocator=None):
+                 overlay_allocator=None, include_indexer=True):
         from .attention_logits_overlay import DEDICATED_ATTENTION_ROLES
 
+        indexer_roles = cls.ATTENTION_INDEXER_ROLES
+
+        def existing_declaration(role, dtype):
+            resolved_device = torch.device(device)
+            if resolved_device.type == "cuda" and resolved_device.index is None:
+                resolved_device = torch.device("cuda", torch.cuda.current_device())
+            for key, value in examples.items():
+                if not isinstance(key, tuple) or len(key) != 3:
+                    continue
+                key_role, key_dtype, key_device = key
+                if key_role != role or key_dtype != dtype:
+                    continue
+                if key_device == resolved_device:
+                    return value
+            return None
+
         def alloc(role, shape, dtype=torch.bfloat16):
+            if not include_indexer and role in indexer_roles:
+                # Draft layers never load selector/indexer weights, so keep the
+                # dataclass attributes as zero-extent placeholders instead of
+                # reserving or declaring their storage.
+                skipped_shape = (0, *shape[1:]) if len(shape) > 1 else (0,)
+                if (
+                    overlay_allocator is None
+                    and examples is not None
+                    and role not in DEDICATED_ATTENTION_ROLES
+                ):
+                    # Preserve the existing aliased-view contract for callers
+                    # that share a pre-existing declaration catalog without
+                    # creating a new zero-element declaration entry.
+                    existing = existing_declaration(role, dtype)
+                    if existing is not None:
+                        try:
+                            return existing.reshape(-1)[:0].view(skipped_shape)
+                        except (AttributeError, RuntimeError):
+                            pass
+                return torch.zeros(skipped_shape, dtype=dtype, device=device)
             if overlay_allocator is not None and role not in DEDICATED_ATTENTION_ROLES:
                 return overlay_allocator(role, shape, dtype)
             if examples is not None:
@@ -611,6 +699,307 @@ def _commit_ratio2_pending_pdl(
         vs, gs, dvs, dgs, dps,
         MAX_ROW=MAX_ROW, WIDTH=WIDTH, BLOCK=BLOCK, USE_PDL=True,
     )
+
+
+@triton.jit(do_not_specialize=("offset", "half_rows", "rows"))
+def _prepare_compress_half_meta_kernel(
+    LiveCounts,
+    QueryStartLoc,
+    StartsIn,
+    QslOut,
+    CountsOut,
+    StartsOut,
+    offset,
+    half_rows,
+    rows,
+    SHIFT_STARTS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    """Build half-chunk compressor qsl, live_counts, and shifted starts in one CTA."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    offset64 = tl.full((), 0, tl.int64) + offset
+    half64 = tl.full((), 0, tl.int64) + half_rows
+    live0 = tl.load(LiveCounts).to(tl.int64)
+    live1 = tl.load(LiveCounts + 1).to(tl.int32)
+    qsl0 = tl.load(QueryStartLoc).to(tl.int32)
+    nt = tl.minimum(tl.maximum(live0 - offset64, 0), half64).to(tl.int32)
+    tl.store(QslOut, qsl0)
+    tl.store(QslOut + 1, nt)
+    tl.store(CountsOut, nt)
+    tl.store(CountsOut + 1, live1)
+    if SHIFT_STARTS:
+        rows64 = tl.full((), 0, tl.int64) + rows
+        r = tl.arange(0, BLOCK_R).to(tl.int64)
+        mask = r < rows64
+        base = tl.load(StartsIn + r, mask=mask, other=0)
+        tl.store(StartsOut + r, base + half64.to(StartsOut.dtype.element_ty), mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _can_fuse_compress_half_meta(metadata, half_rows: int, half_idx: int) -> bool:
+    if isinstance(half_rows, bool) or not isinstance(half_rows, int) or not (0 < half_rows < (1 << 31)):
+        return False
+    if isinstance(half_idx, bool) or half_idx not in (0, 1):
+        return False
+    lc = getattr(metadata, "live_counts", None)
+    qsl = getattr(metadata, "query_start_loc", None)
+    starts = getattr(metadata, "starts", None)
+    if lc is None or qsl is None or starts is None:
+        return False
+    if not (lc.is_cuda and qsl.device == lc.device and starts.device == lc.device):
+        return False
+    if not (lc.ndim == 1 and lc.shape[0] >= 2 and lc.is_contiguous() and lc.dtype == torch.int32):
+        return False
+    if not (qsl.ndim == 1 and qsl.shape[0] >= 1 and qsl.is_contiguous() and qsl.dtype == torch.int32):
+        return False
+    if half_idx == 1:
+        if not (
+            starts.ndim == 1
+            and 1 <= starts.shape[0] <= 1024
+            and starts.is_contiguous()
+            and starts.dtype in (torch.int32, torch.int64)
+        ):
+            return False
+    return True
+
+
+def _prepare_compress_half_meta(metadata, half_rows: int, half_idx: int):
+    if _can_fuse_compress_half_meta(metadata, half_rows, half_idx):
+        device = metadata.live_counts.device
+        qsl = torch.empty((2,), dtype=torch.int32, device=device)
+        counts = torch.empty((2,), dtype=torch.int32, device=device)
+        shift_starts = half_idx != 0
+        starts = torch.empty_like(metadata.starts) if shift_starts else metadata.starts
+        rows = int(metadata.starts.shape[0]) if shift_starts else 1
+        block_r = max(16, triton.next_power_of_2(rows)) if shift_starts else 16
+        use_pdl = _supports_pdl(device)
+        launch_kwargs = (
+            {"num_warps": 1, "USE_PDL": True, "launch_pdl": True}
+            if use_pdl
+            else {"num_warps": 1, "USE_PDL": False}
+        )
+        torch.library.wrap_triton(_prepare_compress_half_meta_kernel)[(1,)](
+            metadata.live_counts,
+            metadata.query_start_loc,
+            metadata.starts if shift_starts else metadata.query_start_loc,
+            qsl,
+            counts,
+            starts if shift_starts else qsl,
+            0 if half_idx == 0 else half_rows,
+            half_rows,
+            rows,
+            SHIFT_STARTS=shift_starts,
+            BLOCK_R=block_r,
+            **launch_kwargs,
+        )
+        return qsl, counts, starts
+    offset = 0 if half_idx == 0 else half_rows
+    nt = (metadata.live_counts[:1] - offset).clamp(0, half_rows).to(torch.int32)
+    qsl = torch.cat((metadata.query_start_loc[:1], nt), dim=0)
+    counts = torch.cat((nt, metadata.live_counts[1:2]), dim=0)
+    starts = metadata.starts if half_idx == 0 else metadata.starts + half_rows
+    return qsl, counts, starts
+
+
+@triton.jit(do_not_specialize=("pvs", "pgs", "pps", "dvs", "dgs", "dps", "dest_rows"))
+def _save_ratio2_pending_kernel(
+    PendingValues,
+    PendingGates,
+    PendingPosition,
+    Lengths,
+    StateRows,
+    DestValues,
+    DestGates,
+    DestPosition,
+    pvs,
+    pgs,
+    pps,
+    dvs,
+    dgs,
+    dps,
+    dest_rows,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GATE_CARRY_BY_POS: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    """Save ratio-2 pending values, gates, and position into continuation pool rows in one launch."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(Lengths + row).to(tl.int64)
+    dest_rows64 = tl.full((), 0, tl.int64) + dest_rows
+    if length > 0:
+        slot = tl.load(StateRows + row).to(tl.int64)
+        if (slot > 0) & (slot < dest_rows64):
+            pvs64 = tl.full((), 0, tl.int64) + pvs
+            pgs64 = tl.full((), 0, tl.int64) + pgs
+            pps64 = tl.full((), 0, tl.int64) + pps
+            dvs64 = tl.full((), 0, tl.int64) + dvs
+            dgs64 = tl.full((), 0, tl.int64) + dgs
+            dps64 = tl.full((), 0, tl.int64) + dps
+            pos = tl.load(PendingPosition + row * pps64)
+            tl.store(DestPosition + slot * dps64, pos)
+            if GATE_CARRY_BY_POS:
+                write_carry = pos >= 0
+            else:
+                write_carry = tl.full((), 1, tl.int32) != 0
+            if write_carry:
+                cols = tl.arange(0, BLOCK).to(tl.int64)
+                if WIDTH == BLOCK:
+                    tl.store(
+                        DestValues + slot * dvs64 + cols,
+                        tl.load(PendingValues + row * pvs64 + cols, eviction_policy="evict_first"),
+                    )
+                    tl.store(
+                        DestGates + slot * dgs64 + cols,
+                        tl.load(PendingGates + row * pgs64 + cols, eviction_policy="evict_first"),
+                    )
+                else:
+                    mask = cols < WIDTH
+                    tl.store(
+                        DestValues + slot * dvs64 + cols,
+                        tl.load(PendingValues + row * pvs64 + cols, mask=mask, eviction_policy="evict_first"),
+                        mask=mask,
+                    )
+                    tl.store(
+                        DestGates + slot * dgs64 + cols,
+                        tl.load(PendingGates + row * pgs64 + cols, mask=mask, eviction_policy="evict_first"),
+                        mask=mask,
+                    )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _can_fuse_save_ratio2_pending(
+    pending_values,
+    pending_gates,
+    pending_position,
+    lengths,
+    state_rows,
+    dest_values,
+    dest_gates,
+    dest_position,
+) -> bool:
+    if not dest_values.is_cuda:
+        return False
+    device = dest_values.device
+    for tensor in (
+        pending_values,
+        pending_gates,
+        pending_position,
+        lengths,
+        state_rows,
+        dest_gates,
+        dest_position,
+    ):
+        if tensor.device != device:
+            return False
+    if pending_values is dest_values or pending_gates is dest_gates or pending_position is dest_position:
+        return False
+    if pending_values.ndim != 2 or pending_gates.ndim != 2:
+        return False
+    rows, width = int(pending_values.shape[0]), int(pending_values.shape[1])
+    if rows <= 0 or not (0 < width <= 2048):
+        return False
+    if tuple(pending_gates.shape) != (rows, width):
+        return False
+    if pending_values.stride(1) != 1 or pending_gates.stride(1) != 1:
+        return False
+    if pending_values.stride(0) < width or pending_gates.stride(0) < width:
+        return False
+    if pending_position.ndim == 1:
+        if pending_position.shape[0] != rows or pending_position.stride(0) < 1:
+            return False
+    elif pending_position.ndim == 2:
+        if tuple(pending_position.shape) != (rows, 1) or pending_position.stride(1) != 1 or pending_position.stride(0) < 1:
+            return False
+    else:
+        return False
+    if dest_values.ndim != 2 or dest_gates.ndim != 2 or dest_position.ndim != 2:
+        return False
+    dest_rows = int(dest_values.shape[0])
+    if dest_rows <= 0 or dest_gates.shape[0] != dest_rows or dest_position.shape[0] != dest_rows:
+        return False
+    if dest_values.shape[1] != width or dest_gates.shape[1] != width or dest_position.shape[1] != 1:
+        return False
+    if dest_values.stride(1) != 1 or dest_gates.stride(1) != 1:
+        return False
+    if dest_values.stride(0) < width or dest_gates.stride(0) < width or dest_position.stride(0) < 1:
+        return False
+    if pending_values.dtype != dest_values.dtype or pending_gates.dtype != dest_gates.dtype:
+        return False
+    if pending_position.dtype != dest_position.dtype or pending_position.dtype not in (torch.int32, torch.int64):
+        return False
+    if not (lengths.ndim == 1 and lengths.shape[0] == rows and lengths.is_contiguous() and lengths.dtype in (torch.int32, torch.int64)):
+        return False
+    if not (state_rows.ndim == 1 and state_rows.shape[0] == rows and state_rows.is_contiguous() and state_rows.dtype in (torch.int32, torch.int64)):
+        return False
+    return True
+
+
+def _save_ratio2_pending(
+    pending_values,
+    pending_gates,
+    pending_position,
+    lengths,
+    state_rows,
+    dest_values,
+    dest_gates,
+    dest_position,
+    *,
+    gate_carry_by_pos: bool,
+) -> None:
+    rows = int(pending_values.shape[0])
+    if rows == 0:
+        return
+    if _can_fuse_save_ratio2_pending(
+        pending_values,
+        pending_gates,
+        pending_position,
+        lengths,
+        state_rows,
+        dest_values,
+        dest_gates,
+        dest_position,
+    ):
+        width = int(pending_values.shape[1])
+        use_pdl = _supports_pdl(dest_values.device)
+        launch_kwargs = (
+            {"num_warps": 4, "USE_PDL": True, "launch_pdl": True}
+            if use_pdl
+            else {"num_warps": 4, "USE_PDL": False}
+        )
+        torch.library.wrap_triton(_save_ratio2_pending_kernel)[(rows,)](
+            pending_values,
+            pending_gates,
+            pending_position,
+            lengths,
+            state_rows,
+            dest_values,
+            dest_gates,
+            dest_position,
+            pending_values.stride(0),
+            pending_gates.stride(0),
+            pending_position.stride(0),
+            dest_values.stride(0),
+            dest_gates.stride(0),
+            dest_position.stride(0),
+            dest_values.shape[0],
+            WIDTH=width,
+            BLOCK=max(16, triton.next_power_of_2(width)),
+            GATE_CARRY_BY_POS=gate_carry_by_pos,
+            **launch_kwargs,
+        )
+        return
+    active = lengths > 0
+    carry_mask = active & (pending_position.view(-1) >= 0) if gate_carry_by_pos else active
+    save_hidden(pending_values.view(rows, -1), dest_values, state_rows, carry_mask)
+    save_hidden(pending_gates.view(rows, -1), dest_gates, state_rows, carry_mask)
+    save_hidden(pending_position.view(rows, -1), dest_position, state_rows, active)
 
 
 def _supports_strided_vg() -> bool:
@@ -712,6 +1101,100 @@ def _compressor_vg_weight(values_weight: torch.Tensor, gates_weight: torch.Tenso
     return vg_weight
 
 
+_COMPRESSOR_VG_LIVE_GATING_MIN_TOKENS = 64
+_ATTENTION_PROJECTION_LIVE_GATING_MIN_TOKENS = 64
+# Keep single-pass MLA live-row gating at >= 96 tokens (v0.4.0 floor):
+# lowering this floor to 32 pushed b8w16p48v (C=32) and b16w16p64v (C=64)
+# onto `mapped_live_UnifiedPrefillMGKernel` for +513.2 us (+34%) and
+# +655.1 us (+41%) across 38 calls in wide-decode profiling.
+_ATTENTION_MLA_LIVE_GATING_MIN_TOKENS = 96
+
+
+def _attention_benchmark_live_tokens(tokens: int) -> int:
+    """Return a two-thirds partial-fill benchmark row count bounded to ``[1, tokens]``."""
+    return min(int(tokens), max(1, (int(tokens) * 2) // 3))
+
+
+def _attention_mla_benchmark_live_tokens(mla_tokens: int, *, mode: str) -> int:
+    """Return the partial-fill benchmark row count for single-pass MLA live-row gating."""
+    tokens = int(mla_tokens)
+    if mode == "prefill":
+        return _attention_benchmark_live_tokens(tokens)
+    return min(tokens, max(1, (tokens * 43) // 100))
+
+
+def _compressor_vg_live_gating_enabled(
+    *, row_shard: bool, proj_tokens: int, compress_tokens: int, has_live_counts: bool
+) -> bool:
+    """Return True when compressor V/G projections gate inactive tail rows.
+
+    BF16 compressor projections (``N=512`` or fused ``N=1024``, ``K=5120``) use
+    32-row prefill tiles from ``64`` rows upward, exposing at least two M-tiles.
+    """
+    return bool(
+        not row_shard
+        and int(proj_tokens) == int(compress_tokens)
+        and int(proj_tokens) >= _COMPRESSOR_VG_LIVE_GATING_MIN_TOKENS
+        and has_live_counts
+    )
+
+
+def _attention_projection_live_gating_enabled(
+    *,
+    mode: str,
+    sharded: bool,
+    row_shard_attention: bool,
+    prefix_tokens: int,
+    mla_tokens: int,
+    tokens: int,
+    has_live_counts: bool,
+) -> bool:
+    """Return True when attention norm, projections, and output gate inactive tail rows.
+
+    At ``64`` rows and above, ``PreparedMLANormQuant`` and MXFP8 row quantization
+    gate per row, ``index_weight`` gates per row (TC-GEMV at ``64``) or in 32-row
+    tiles (prefill router from ``65``), ``index_query`` uses preencoded inputs, and
+    MXFP8 dense/WO projections expose 16- or 32-row tiles with at least two M-tiles.
+    """
+    cap = int(tokens)
+    return bool(
+        mode in ("verify", "prefill", "draft")
+        and not sharded
+        and not row_shard_attention
+        and int(prefix_tokens) == cap
+        and int(mla_tokens) == cap
+        and cap >= _ATTENTION_PROJECTION_LIVE_GATING_MIN_TOKENS
+        and has_live_counts
+    )
+
+
+def _attention_mla_live_gating_enabled(
+    *,
+    mode: str,
+    mla_mode: str,
+    sharded: bool,
+    row_shard_attention: bool,
+    mla_tokens: int,
+    tokens: int,
+    has_live_counts: bool,
+) -> bool:
+    """Return True when single-pass compressed MLA gates inactive tail rows.
+
+    Single-pass compressed MLA and indexed-page mapping gate per token row and
+    enable 16/32 head-block selection for V4.1 BF16 when live-row gating is declared.
+    """
+    cap = int(tokens)
+    return bool(
+        mode in ("verify", "prefill", "draft")
+        and mla_mode in ("extend", "verify", "draft_extend")
+        and not sharded
+        and not row_shard_attention
+        and int(mla_tokens) == cap
+        and cap >= _ATTENTION_MLA_LIVE_GATING_MIN_TOKENS
+        and has_live_counts
+    )
+
+
 class PreparedCompressor:
     def __init__(self, layer, weights, source, metadata, pool, slots, *, session, name,
                  deferred=False, examples=None, proj_tokens=None, compress_tokens=None,
@@ -739,16 +1222,16 @@ class PreparedCompressor:
         def zeros(shape, dtype):
             return torch.zeros(shape, device=device, dtype=dtype)
         values_dtype = torch.float32 if ratio == 2 else torch.bfloat16
-        self.vg_live_tokens_gating = bool(
-            not row_shard
-            and p_tokens == c_tokens
-            and p_tokens > 128
-            and getattr(metadata, "live_counts", None) is not None
+        self.vg_live_tokens_gating = _compressor_vg_live_gating_enabled(
+            row_shard=row_shard,
+            proj_tokens=p_tokens,
+            compress_tokens=c_tokens,
+            has_live_counts=getattr(metadata, "live_counts", None) is not None,
         )
         proj_live_kwargs = (
             {
                 "live_tokens_gating": True,
-                "benchmark_live_tokens": max(128, (p_tokens * 2) // 3),
+                "benchmark_live_tokens": _attention_benchmark_live_tokens(p_tokens),
             }
             if self.vg_live_tokens_gating
             else {}
@@ -928,11 +1411,7 @@ class PreparedCompressor:
 
         m = metadata
         h = values_half.shape[0]
-        offset = 0 if half_idx == 0 else h
-        nt = (m.live_counts[:1] - offset).clamp(0, h).to(torch.int32)
-        qsl = torch.cat((m.query_start_loc[:1], nt), dim=0)
-        counts = torch.cat((nt, m.live_counts[1:2]), dim=0)
-        starts = m.starts if half_idx == 0 else m.starts + h
+        qsl, counts, starts = _prepare_compress_half_meta(m, h, half_idx)
         output = torch.empty((h, 512), dtype=torch.bfloat16, device=values_half.device)
         emitted = torch.empty(h, dtype=torch.bool, device=values_half.device)
         emitted_slots = torch.empty((h,), dtype=torch.int64, device=values_half.device)
@@ -942,13 +1421,17 @@ class PreparedCompressor:
             _run_ratio2(self.plan.handle, values_half, gates_half, self.weight, qsl, starts,
                 self.state_ids, slots_half, counts, *pending.values(), output, emitted, emitted_slots)
             if half_idx == 1 and not self.deferred:
-                active = m.lengths > 0
-                has_carry = active & (pending["pending_position"] >= 0)
-                for key in ("pending_values", "pending_gates"):
-                    save_hidden(pending[key].view(pending[key].shape[0], -1),
-                                self.pool.region(f"layer{self.layer}.{key}"), m.state_rows, has_carry)
-                save_hidden(pending["pending_position"].view(pending["pending_position"].shape[0], -1),
-                            self.pool.region(f"layer{self.layer}.pending_position"), m.state_rows, active)
+                _save_ratio2_pending(
+                    pending["pending_values"],
+                    pending["pending_gates"],
+                    pending["pending_position"],
+                    m.lengths,
+                    m.state_rows,
+                    self.pool.region(f"layer{self.layer}.pending_values"),
+                    self.pool.region(f"layer{self.layer}.pending_gates"),
+                    self.pool.region(f"layer{self.layer}.pending_position"),
+                    gate_carry_by_pos=True,
+                )
         else:
             _run_ratio1(self.plan.handle, values_half, self.weight, qsl, starts,
                 self.state_ids, slots_half, counts, output, emitted, emitted_slots)
@@ -995,9 +1478,17 @@ class PreparedCompressor:
             _run_ratio2(self.plan.handle, values, gates, self.weight, m.query_start_loc, m.starts,
                 state_ids, slots, m.live_counts, *pending.values(), output, emitted, emitted_slots)
             if not self.deferred:
-                for key, value in pending.items():
-                    save_hidden(value.view(value.shape[0], -1), self.pool.region(f"layer{self.layer}.{key}"),
-                                m.state_rows, m.lengths > 0)
+                _save_ratio2_pending(
+                    pending["pending_values"],
+                    pending["pending_gates"],
+                    pending["pending_position"],
+                    m.lengths,
+                    m.state_rows,
+                    self.pool.region(f"layer{self.layer}.pending_values"),
+                    self.pool.region(f"layer{self.layer}.pending_gates"),
+                    self.pool.region(f"layer{self.layer}.pending_position"),
+                    gate_carry_by_pos=False,
+                )
         else:
             values = self.project_values(source, **proj_live) if proj_live else self.project_values(source)
             if self.values_gather is not None:
@@ -1265,11 +1756,22 @@ class PreparedBF16GroupedOutputProjection:
         rank = weights["wo_a"].shape[0] // self.groups
         wo_a_g = weights["wo_a"].view(self.groups, rank, group_width).transpose(1, 2).contiguous()
         self.mid_shape = (self.groups, tokens, rank)
-        mid = torch.zeros(self.mid_shape, dtype=torch.bfloat16, device=source.device)
-        flat = torch.zeros((tokens, self.groups * rank), dtype=torch.bfloat16, device=source.device)
+        # These two tensors are construction-time layout templates: ``functional()``
+        # records their shapes/strides and clears the outputs, so runtime calls allocate
+        # fresh tensors. They have identical contiguous BF16 storage, so share one
+        # buffer; likewise validate ``wo_a`` against a zero-copy grouped view of source.
+        template = torch.zeros((self.groups * tokens * rank,), dtype=torch.bfloat16, device=source.device)
+        mid = template.view(self.groups, tokens, rank)
+        flat = template.view(tokens, self.groups * rank)
+        grouped_source = (
+            source.view(tokens, self.groups, group_width).transpose(0, 1)
+            if source.is_contiguous()
+            else torch.zeros(
+                (self.groups, tokens, group_width), dtype=torch.bfloat16, device=source.device
+            )
+        )
         self.wo_a = BatchedUnquantizedProjection(
-            torch.zeros((self.groups, tokens, group_width), dtype=torch.bfloat16, device=source.device),
-            wo_a_g, mid, major="n", session=session, name=name + ".wo_a",
+            grouped_source, wo_a_g, mid, major="n", session=session, name=name + ".wo_a",
         )
         self.wo_b = UnquantizedProjection(flat, weights["wo_b"], output, session=session, name=name + ".wo_b")
         self.plan = self.wo_b.plan
@@ -1373,21 +1875,21 @@ _EXTEND_HEAD_TOKEN_THRESHOLD = 1536
 
 
 def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:
-    """Return True when decode or verify has enough head-token occupancy for single-pass extend.
+    """Return True when decode, verify, or draft has enough occupancy for single-pass extend.
 
-    Prefill always runs ``extend`` and draft stays on ``decode``.
-    Wide-head configurations (``heads >= 32``, e.g., DP-Attention 64H or TP2 32H)
-    qualify for ``decode`` and ``verify`` once ``mla_tokens > 32`` and
-    ``mla_tokens * heads >= 1536`` (``mla_tokens >= 33`` at 64H, ``>= 48`` at 32H).
-    Narrower head partitions (``heads < 32``, e.g., TP3 24H, TP4 16H, or TP8 8H)
-    keep ``decode`` on split-KV and qualify ``verify`` once ``mla_tokens >= 128``
+    Prefill always runs ``extend``. Wide-head configurations (``heads >= 32``,
+    e.g., DP-Attention 64H or TP2 32H) qualify for ``decode``, ``verify``, and
+    ``draft`` once ``mla_tokens > 32`` and ``mla_tokens * heads >= 1536``
+    (``mla_tokens >= 33`` at 64H, ``>= 48`` at 32H). Narrower head partitions
+    (``heads < 32``, e.g., TP3 24H, TP4 16H, or TP8 8H) keep ``decode`` on
+    split-KV and qualify ``verify`` and ``draft`` once ``mla_tokens >= 128``
     and ``mla_tokens * heads >= 1536`` (``>= 128`` at 24H/16H, ``>= 192`` at 8H).
     """
     tokens = int(mla_tokens)
     local_heads = int(heads)
     if tokens <= 32 or tokens * local_heads < _EXTEND_HEAD_TOKEN_THRESHOLD:
         return False
-    if mode == "verify":
+    if mode in ("verify", "draft"):
         return local_heads >= 32 or tokens >= 128
     if mode == "decode":
         return local_heads >= 32
@@ -1418,6 +1920,36 @@ def _supports_fused_mxfp8_wo(*, mode: str, mla_tokens: int, heads: int, output_w
         and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
         and supports_fused_mxfp8_wo()
     )
+
+
+def _resolve_mla_indexed_indices(scratch_selected, mla_tokens, *, dfly_indexed, examples, device):
+    """Return a valid ``(mla_tokens, width)`` int32 template for PreparedCompressedMLA.
+
+    ``DraftScratch`` skips indexer declarations (0-row placeholder), so DFly2
+    draft layers—which consume target-layer selected indices via ``layer_sel``
+    at runtime—must source a nonzero declaration template during preparation
+    without re-allocating persistent draft scratch.
+    """
+    indexed_indices = scratch_selected[:mla_tokens]
+    if dfly_indexed and indexed_indices.shape[0] < mla_tokens:
+        width = scratch_selected.shape[1] if len(scratch_selected.shape) > 1 else 512
+        if examples is not None:
+            indexed_indices = declaration_tensor(
+                examples,
+                "attn.selected",
+                (mla_tokens, width),
+                scratch_selected.dtype,
+                device,
+            )
+            indexed_indices.fill_(-1)
+        else:
+            indexed_indices = torch.full(
+                (mla_tokens, width),
+                -1,
+                dtype=scratch_selected.dtype,
+                device=device,
+            )
+    return indexed_indices
 
 
 class PreparedAttention:
@@ -1738,19 +2270,19 @@ class PreparedAttention:
             if supports_norm_opt
             else {}
         )
-        self.live_tokens_gating = bool(
-            mode in ("verify", "prefill", "draft")
-            and not sharded
-            and not self.row_shard_attention
-            and prefix_tokens == tokens
-            and mla_tokens == tokens
-            and tokens >= 192
-            and getattr(metadata, "live_counts", None) is not None
+        self.live_tokens_gating = _attention_projection_live_gating_enabled(
+            mode=mode,
+            sharded=sharded,
+            row_shard_attention=self.row_shard_attention,
+            prefix_tokens=prefix_tokens,
+            mla_tokens=mla_tokens,
+            tokens=tokens,
+            has_live_counts=getattr(metadata, "live_counts", None) is not None,
         )
         live_init_kwargs = (
             {
                 "live_tokens_gating": True,
-                "benchmark_live_tokens": max(128, (tokens * 2) // 3),
+                "benchmark_live_tokens": _attention_benchmark_live_tokens(tokens),
             }
             if self.live_tokens_gating
             else {}
@@ -1934,13 +2466,22 @@ class PreparedAttention:
                 else None
             )
             use_compact_pages = self.use_request_page_table or self.use_query_start_loc
+            cand_block_size = 8 if supports_compact_block_candidates() else 1
             for first in range(0, idx_tokens, self.indexer_query_rows):
                 last = min(idx_tokens, first + self.indexer_query_rows)
                 candidates = {}
                 if layer == candidate_source:
-                    candidates = dict(candidates_out=scratch.candidates[first:last], counts_out=scratch.candidate_counts[first:last])
+                    candidates = dict(
+                        candidates_out=scratch.candidates[first:last],
+                        counts_out=scratch.candidate_counts[first:last],
+                        candidate_block_size=cand_block_size,
+                    )
                 elif layer > candidate_source:
-                    candidates = dict(candidates=scratch.candidates[first:last], counts=scratch.candidate_counts[first:last])
+                    candidates = dict(
+                        candidates=scratch.candidates[first:last],
+                        counts=scratch.candidate_counts[first:last],
+                        candidate_block_size=cand_block_size,
+                    )
                 score_kwargs = (
                     dict(
                         output_scores=declaration_tensor(
@@ -1967,6 +2508,11 @@ class PreparedAttention:
                     **score_kwargs,
                     **candidates)
                 self.selectors.append(selector)
+            if (self.use_request_page_table
+                    and not self.row_shard_attention
+                    and getattr(self, "shard_rows", None) is None
+                    and any(getattr(selector, "uses_multiquery", False) for selector in self.selectors)):
+                self.window_metadata.need_selector_request_ids = True
             if self.dcp_decode is not None:
                 self.dcp_topk_merge = PreparedDcpTopKMerge(
                     idx_tokens,
@@ -1979,7 +2525,14 @@ class PreparedAttention:
                 )
         indexed = ({} if (not self.ratio and not self.dfly_indexed) else dict(
             indexed=pool.pages[f"layer{self.source.layer}.latent_page"],
-            indexed_indices=scratch.selected[:mla_tokens], indexed_lengths=self.index_lengths[:mla_tokens],
+            indexed_indices=_resolve_mla_indexed_indices(
+                scratch.selected,
+                mla_tokens,
+                dfly_indexed=self.dfly_indexed,
+                examples=examples,
+                device=device,
+            ),
+            indexed_lengths=self.index_lengths[:mla_tokens],
             page_table=self.page_table[:mla_tokens],
             indexed_page_size=128 // (1 if self.dfly_indexed else self.ratio)))
         mla_fused_kwargs = (
@@ -1992,22 +2545,20 @@ class PreparedAttention:
             if self.fused_mxfp8_wo
             else {}
         )
-        self.mla_live_tokens_gating = bool(
-            mode in ("verify", "prefill", "draft")
-            and mla_mode in ("extend", "verify", "draft_extend")
-            and not sharded
-            and not self.row_shard_attention
-            and mla_tokens == tokens
-            and tokens >= 96
-            and getattr(metadata, "live_counts", None) is not None
+        self.mla_live_tokens_gating = _attention_mla_live_gating_enabled(
+            mode=mode,
+            mla_mode=mla_mode,
+            sharded=sharded,
+            row_shard_attention=self.row_shard_attention,
+            mla_tokens=mla_tokens,
+            tokens=tokens,
+            has_live_counts=getattr(metadata, "live_counts", None) is not None,
         )
         mla_live_kwargs = (
             {
                 "live_tokens_gating": True,
-                "benchmark_live_tokens": (
-                    max(128, (mla_tokens * 2) // 3)
-                    if mode == "prefill"
-                    else max(40, (mla_tokens * 43) // 100)
+                "benchmark_live_tokens": _attention_mla_benchmark_live_tokens(
+                    mla_tokens, mode=mode
                 ),
             }
             if self.mla_live_tokens_gating
@@ -2599,6 +3150,10 @@ class PreparedAttention:
                 selected, candidates, candidate_counts = self._run_selectors(
                     index_query, index_weights, m, m.token_page_table, geometry.lengths,
                     geometry.active_width, candidates, candidate_counts,
+                    request_ids=(
+                        getattr(indices, "selector_request_ids", None)
+                        if getattr(self, "shard_rows", None) is None else None
+                    ),
                 )
         return (query, window_cache, (selected, candidates, candidate_counts), geometry, layer_angles, records)
 
@@ -2616,6 +3171,7 @@ class PreparedAttention:
         shard_inputs=None,
         rank_rows=None,
         quantized_list=None,
+        request_ids=None,
     ):
         use_req_table = getattr(self, "use_request_page_table", False)
         use_qstart_table = getattr(self, "use_query_start_loc", False)
@@ -2623,12 +3179,8 @@ class PreparedAttention:
         use_qstart_any = use_qstart_table and any(getattr(sel, "uses_multiquery", False) for sel in self.selectors)
         total_rows = index_query.shape[0]
         if use_req_any:
-            req_source = (
-                shard_inputs.requests
-                if shard_inputs is not None and shard_inputs.requests is not None
-                else (metadata.requests if rank_rows is None else rank_rows(metadata.requests))
-            )[:total_rows]
-            selector_req_ids = req_source.clamp(0, metadata.page_table.shape[0] - 1).to(torch.int32).contiguous()
+            selector_req_ids = _resolve_selector_request_ids(
+                metadata, request_ids, shard_inputs, rank_rows, total_rows)
         else:
             selector_req_ids = None
         selector_qstart = (
@@ -2919,7 +3471,12 @@ class PreparedAttention:
                 selector_out = self._run_selectors(
                     index_query, index_weights, m, page_table, lengths,
                     geometry.active_width, candidates, candidate_counts,
-                    shard_inputs=shard_inputs, rank_rows=rank_rows, quantized_list=quantized_list,
+                    shard_inputs=shard_inputs, rank_rows=(None if rows_index is None else rank_rows),
+                    quantized_list=quantized_list,
+                    request_ids=(
+                        getattr(indices, "selector_request_ids", None)
+                        if shard_inputs is None and rows_index is None else None
+                    ),
                 )
                 if len(selector_out) == 4:
                     selected, candidates, candidate_counts, selected_lengths = selector_out

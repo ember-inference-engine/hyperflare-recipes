@@ -53,6 +53,9 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .recipe import DeepSeek4Parameters, RECIPE
+from .state_zero import state_zero_initialized_tensors
+from .vision_zero import vision_zero_initialized_tensors
+from .input_zero import input_zero_initialized_tensors
 from .decoder import PreparedDecoder, Scratch
 from .dspark import FORWARDS
 from .pool import PAGE_TOKENS, ContinuationPool, continuation_layout, page_bytes
@@ -60,6 +63,7 @@ from hyperflare_recipes.components.deepseek_vision import (PreparedVision, Visio
     PrefillVisionInputs, PreparedVisionGeneration, VisionState)
 from .weights import ModelWeights
 from ignition.preparation.bootstrap import BasePreparationConfig
+from .completion_zero import completion_zero_ranges
 
 PATCH_CAPACITIES = (576, 1152, 2304, 3456)
 
@@ -647,12 +651,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
         memory.update(speculative_round_shapes=config.speculative_round_shapes,
                       speculative_graph_budget=config.speculative_graph_budget)
-    disposable = [vision_state.arena, *vision_inputs.disposable_tensors()]
+    disposable = [
+        vision_state.arena,
+        *vision_inputs.disposable_tensors(),
+        *state_zero_initialized_tensors(requests, admission, commands),
+        *vision_zero_initialized_tensors(vision_inputs, vision_prefill, vision_state),
+    ]
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
+    disposable.extend(input_zero_initialized_tensors(inputs, frame, sequence))
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'head_mix', 'draft', 'vision')),
         device=config.devices[rank],
         graphs=graphs,
@@ -663,7 +673,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         server_config=server_config,
         memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges()),
+                           *storage_ranges(disposable), *completion_zero_ranges(completion)),
         resources=(scoring,
             weights,
             vision_state,

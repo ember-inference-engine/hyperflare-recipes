@@ -9,7 +9,84 @@ import heapq
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - pure-stdlib CPU test cells
+    triton = None
+    tl = None
+
 from .linear import UnquantizedProjection
+
+
+if triton is not None and tl is not None:
+
+    @triton.jit(do_not_specialize=("CandidateStride", "DraftStride", "ActiveStride"))
+    def _pack_confidence_predecessors_kernel(
+        Candidates,
+        Drafts,
+        Active,
+        Out,
+        CandidateStride,
+        DraftStride,
+        ActiveStride,
+        DEPTH: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        batch = tl.program_id(0).to(tl.int64)
+        offsets = tl.arange(0, BLOCK_D).to(tl.int64)
+        mask = offsets < DEPTH
+        first = tl.load(Candidates + batch * CandidateStride)
+        live = tl.load(Active + batch * ActiveStride) != 0
+        zero = first - first
+        token = tl.where(live, first, zero)
+        prior = tl.load(
+            Drafts + batch * DraftStride + tl.maximum(offsets - 1, 0),
+            mask=mask & (offsets > 0),
+            other=zero,
+        )
+        packed = tl.where(offsets == 0, token, prior)
+        tl.store(Out + batch * DEPTH + offsets, packed, mask=mask)
+
+    @triton.jit(do_not_specialize=(
+        "HiddenStrideBatch",
+        "HiddenStridePosition",
+        "EmbeddedStrideBatch",
+        "EmbeddedStridePosition",
+    ))
+    def _pack_confidence_features_kernel(
+        Hidden,
+        Embedded,
+        Out,
+        HiddenStrideBatch,
+        HiddenStridePosition,
+        EmbeddedStrideBatch,
+        EmbeddedStridePosition,
+        DEPTH: tl.constexpr,
+        HIDDEN: tl.constexpr,
+        EMBEDDED: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        block = tl.program_id(1).to(tl.int64)
+        batch = row // DEPTH
+        position = row - batch * DEPTH
+        offsets = block * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        hidden_mask = offsets < HIDDEN
+        hidden = tl.load(
+            Hidden + batch * HiddenStrideBatch + position * HiddenStridePosition + offsets,
+            mask=hidden_mask,
+            other=0.0,
+        )
+        row_base = Out + row * (HIDDEN + EMBEDDED)
+        tl.store(row_base + offsets, hidden, mask=hidden_mask)
+        embedded_mask = offsets < EMBEDDED
+        embedded = tl.load(
+            Embedded + batch * EmbeddedStrideBatch + position * EmbeddedStridePosition + offsets,
+            mask=embedded_mask,
+            other=0.0,
+        )
+        tl.store(row_base + HIDDEN + offsets, embedded, mask=embedded_mask)
 
 
 def causal_prefix(confidences, threshold):
@@ -93,6 +170,9 @@ class PreparedDraftConfidence:
         markov = torch.empty((tokens.numel(), embedding.shape[1]), dtype=embedding.dtype, device=embedding.device)
         features = torch.empty((tokens.numel(), weight.shape[1]), dtype=weight.dtype, device=embedding.device)
         logits = torch.empty((tokens.numel(), 1), dtype=torch.float32, device=embedding.device)
+        self.hidden_width = hidden_width
+        self.embedding_width = embedding.shape[1]
+        self.feature_width = weight.shape[1]
         self.embedding = PreparedEmbedding(embedding, tokens, markov, session=owner.session,
             name=name + ".canonical_predecessors").functional(session=owner.session, dynamic_inputs=True)
         self.projection = UnquantizedProjection(features, weight, logits,
@@ -111,10 +191,91 @@ class PreparedDraftConfidence:
         self.batch, self.depth, self.offset = batch, width - 1, offset
         self.feature_dtype = weight.dtype
 
+    def _fused_predecessors(self, proposal):
+        candidates, drafts, active = proposal.candidates, proposal.drafts, proposal.active
+        if (
+            triton is None
+            or tl is None
+            or self.batch <= 0
+            or self.depth <= 0
+            or not candidates.is_cuda
+            or candidates.dtype != torch.int64
+            or candidates.ndim != 2
+            or candidates.shape[0] != self.batch
+            or candidates.shape[1] < 1
+            or candidates.stride(0) < 1
+            or drafts.dtype != torch.int64
+            or drafts.shape != (self.batch, self.depth)
+            or drafts.stride(0) < 1
+            or drafts.stride(1) != 1
+            or active.dtype != torch.bool
+            or active.shape != (self.batch,)
+            or not active.is_contiguous()
+            or active.device != candidates.device
+            or drafts.device != candidates.device
+        ):
+            return None
+        preceding = torch.empty((self.batch, self.depth), dtype=torch.int64, device=candidates.device)
+        torch.library.wrap_triton(_pack_confidence_predecessors_kernel)[(self.batch,)](
+            candidates,
+            drafts,
+            active,
+            preceding,
+            candidates.stride(0),
+            drafts.stride(0),
+            active.stride(0),
+            DEPTH=self.depth,
+            BLOCK_D=max(16, triton.next_power_of_2(self.depth)),
+        )
+        return preceding
+
+    def _fused_features(self, hidden, embedded):
+        if (
+            triton is None
+            or tl is None
+            or self.batch <= 0
+            or self.depth <= 0
+            or not hidden.is_cuda
+            or self.feature_width != self.hidden_width + self.embedding_width
+            or hidden.dtype != embedded.dtype
+            or hidden.dtype != self.feature_dtype
+            or hidden.shape != (self.batch, self.depth, self.hidden_width)
+            or embedded.shape != (self.batch, self.depth, self.embedding_width)
+            or hidden.stride(-1) != 1
+            or embedded.stride(-1) != 1
+            or hidden.device != embedded.device
+        ):
+            return None
+        features = torch.empty(
+            (self.batch, self.depth, self.feature_width),
+            dtype=self.feature_dtype,
+            device=hidden.device,
+        )
+        torch.library.wrap_triton(_pack_confidence_features_kernel)[
+            (self.batch * self.depth, triton.cdiv(max(self.hidden_width, self.embedding_width), 512))
+        ](
+            hidden,
+            embedded,
+            features,
+            hidden.stride(0),
+            hidden.stride(1),
+            embedded.stride(0),
+            embedded.stride(1),
+            DEPTH=self.depth,
+            HIDDEN=self.hidden_width,
+            EMBEDDED=self.embedding_width,
+            BLOCK_K=512,
+        )
+        return features
+
     def __call__(self, proposal):
         hidden = proposal.features["head_hidden"][:, self.offset:self.offset + self.depth]
-        preceding = torch.cat((torch.where(proposal.active[:, None], proposal.candidates[:, :1], 0),
-                               proposal.drafts[:, :self.depth - 1]), dim=1)
+        preceding = self._fused_predecessors(proposal)
+        if preceding is None:
+            preceding = torch.cat((torch.where(proposal.active[:, None], proposal.candidates[:, :1], 0),
+                                   proposal.drafts[:, :self.depth - 1]), dim=1)
         embedded = self.embedding(token_ids=preceding.reshape(-1)).view(self.batch, self.depth, -1)
-        features = torch.cat((hidden, embedded), dim=-1).to(self.feature_dtype)
+        features = self._fused_features(hidden, embedded)
+        if features is None:
+            features = torch.cat((hidden, embedded), dim=-1).to(self.feature_dtype)
         return self.projection(features.view(self.batch * self.depth, -1)).view(self.batch, self.depth).sigmoid()

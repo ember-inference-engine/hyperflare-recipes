@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 from hyperflare_recipes.components.dspark_context_layout import (  # noqa: E402
     context_scratch_layout,
     context_scratch_reuses_routed,
+    context_scratch_unique_elements,
 )
 from hyperflare_recipes.components.dspark_scratch_alias import (  # noqa: E402
     DRAFT_LOGITS_DRAFT_ELEMENT_BYTES,
@@ -322,15 +323,35 @@ class DSparkScratchSynthesisContractsTests(unittest.TestCase):
         self.assertIn("isolated_key=isolated_logits_key", init_src)
 
     def test_combined_v040_declaration_reclaim_budget_exact(self) -> None:
-        # #67 wide context routed reuse: 48 MiB (441 KV pages) inside 160 MiB dp_ep.routed.
+        # #67 wide context routed reuse: packed unique span is 40 MiB
+        # (projected+main; kv/normalized alias the projected suffix), not the
+        # conservative disjoint 48 MiB. The routed reuse threshold must match
+        # the actual fallback plan's unique_elements exactly.
         ctx_layout = context_scratch_layout(2048, 5120, 3)
-        self.assertTrue(context_scratch_reuses_routed(2048, 5120, 3, 16384 * 5120))
-        routed_reclaim = ctx_layout.total_elements * 2
-        self.assertEqual(routed_reclaim, 50_331_648)
-
-        # #68 fallback packing when routed slab absent: 8 MiB wide, 6.5 MiB narrow sharded.
         fallback_wide = plan_context_scratch(2048, 5120, 512 * 3)
         fallback_narrow = plan_context_scratch(1024, 5120, 512 * 3, local_hidden=1280)
+        self.assertEqual(
+            context_scratch_unique_elements(2048, 5120, 3),
+            fallback_wide.unique_elements,
+        )
+        self.assertEqual(
+            context_scratch_unique_elements(1024, 5120, 3, local_hidden=1280),
+            fallback_narrow.unique_elements,
+        )
+        self.assertEqual(fallback_wide.unique_elements, 2 * 2048 * 5120)
+        self.assertTrue(context_scratch_reuses_routed(
+            2048, 5120, 3, fallback_wide.unique_elements,
+        ))
+        self.assertFalse(context_scratch_reuses_routed(
+            2048, 5120, 3, fallback_wide.unique_elements - 1,
+        ))
+        self.assertTrue(context_scratch_reuses_routed(2048, 5120, 3, 16384 * 5120))
+        routed_reclaim = fallback_wide.unique_elements * 2
+        self.assertEqual(routed_reclaim, 40 * (1 << 20))
+        self.assertEqual(routed_reclaim, 41_943_040)
+        self.assertEqual(ctx_layout.total_elements * 2, 50_331_648)
+
+        # #68 fallback packing when routed slab absent: 8 MiB wide, 6.5 MiB narrow sharded.
         self.assertEqual(fallback_wide.saved_bytes, 8_388_608)
         self.assertEqual(fallback_narrow.saved_bytes, (1536 + 512 + 1280) * 1024 * 2)
 
@@ -362,13 +383,13 @@ class DSparkScratchSynthesisContractsTests(unittest.TestCase):
 
         depth5_logits = catalog_reclaim(5)
         self.assertEqual(depth5_logits, 342_592_000)
-        self.assertEqual(routed_reclaim + depth5_logits, 392_923_648)
-        self.assertEqual((routed_reclaim + depth5_logits) // 113_920, 3449)
+        self.assertEqual(routed_reclaim + depth5_logits, 384_535_040)
+        self.assertEqual((routed_reclaim + depth5_logits) // 113_920, 3375)
 
         depth7_logits = catalog_reclaim(7)
         self.assertEqual(depth7_logits, 479_628_800)
-        self.assertEqual(routed_reclaim + depth7_logits, 529_960_448)
-        self.assertEqual((routed_reclaim + depth7_logits) // 113_920, 4652)
+        self.assertEqual(routed_reclaim + depth7_logits, 521_571_840)
+        self.assertEqual((routed_reclaim + depth7_logits) // 113_920, 4578)
 
         # Mixed case (depth-7 draft with depth-5 target 1536 rows on wide C256) also fits:
         rows7, cols1 = draft_logits_geometry(256 * 7, 1)

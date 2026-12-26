@@ -10,8 +10,11 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
-from math import prod
+from math import isfinite, prod
 import json
+import os
+from pathlib import Path
+import stat
 import sys
 import weakref
 from time import monotonic
@@ -691,6 +694,116 @@ def _release_unused_contexts(device):
             driver.cuDevicePrimaryCtxReset_v2(handle)
 
 
+MAX_QUANTIZATION_CONFIG_BYTES = 128 << 20
+
+
+def _stat_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _read_quantization_config(metadata_path):
+    """Read a checkpoint quantization ``config.json`` as a strict stable snapshot."""
+    path = Path(metadata_path) / "config.json"
+    try:
+        link_info = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"checkpoint quantization config cannot be inspected at {path}: {exc}") from exc
+    if not stat.S_ISREG(link_info.st_mode):
+        raise ValueError(f"checkpoint quantization config must be a regular file at {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"checkpoint quantization config cannot be read at {path}: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"checkpoint quantization config must be a regular file at {path}")
+            if before.st_size > MAX_QUANTIZATION_CONFIG_BYTES:
+                raise ValueError(f"checkpoint quantization config exceeds 128 MiB at {path}")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(before.st_size + 1)
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"checkpoint quantization config cannot be read at {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size or _stat_identity(before) != _stat_identity(after):
+        raise ValueError(f"checkpoint quantization config changed while reading at {path}")
+    try:
+        current = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"checkpoint quantization config changed while reading at {path}: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode) or _stat_identity(current) != _stat_identity(before):
+        raise ValueError(f"checkpoint quantization config changed while reading at {path}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid checkpoint quantization config JSON at {path}: {exc}") from exc
+
+    def unique_fields(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError(f"duplicate JSON field {name!r}")
+            result[name] = value
+        return result
+
+    def finite_number(token):
+        value = float(token)
+        if not isfinite(value):
+            raise ValueError(f"non-finite JSON number {token}")
+        return value
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > 128:
+                raise ValueError(
+                    f"invalid checkpoint quantization config JSON at {path}: JSON nested too deeply"
+                )
+        elif char in "]}":
+            depth -= 1
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=unique_fields,
+            parse_constant=finite_number,
+            parse_float=finite_number,
+        )
+    except RecursionError as exc:
+        raise ValueError(
+            f"invalid checkpoint quantization config JSON at {path}: JSON nested too deeply"
+        ) from exc
+    except ValueError as exc:
+        raise ValueError(f"invalid checkpoint quantization config JSON at {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"checkpoint quantization config must be a JSON object at {path}"
+        )
+    return parsed
+
+
 class DirectWeightLoader:
     """Own b12x tensor views until direct transfers finish.
 
@@ -720,7 +833,7 @@ class DirectWeightLoader:
 
     @cached_property
     def quantization(self):
-        return quantized_layers(json.loads((self.manifest.metadata_path / "config.json").read_text()))
+        return quantized_layers(_read_quantization_config(self.manifest.metadata_path))
 
     def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
         """Load one projection using its checkpoint quantization declaration."""
@@ -1834,20 +1947,33 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
+        scale_scratch_experts=None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
         ``scale_scratch`` is a caller-owned dictionary keyed by expert geometry.
         Sharing it between calls requires serialized routed-expert execution;
         overlapping expert branches must provide separate dictionaries.
-        ``scale_compression="csf"`` losslessly encodes native scales during loading;
-        checkpoints that already contain CSF retain their encoded storage.
+        Passing ``scale_scratch_experts`` shares one backing pair sized for at
+        least that many experts across variable-count layers (such as elastic
+        per-layer EP shadows and serialized draft layers) via contiguous
+        zero-offset prefix slices. ``scale_compression="csf"`` losslessly
+        encodes native scales during loading; checkpoints that already contain
+        CSF retain their encoded storage.
         """
         import torch
 
         self._require_open()
         if scale_compression not in (None, "csf"):
             raise ValueError("MXFP4 expert scale compression must be None or 'csf'")
+        if scale_scratch_experts is not None and (
+            isinstance(scale_scratch_experts, bool)
+            or not isinstance(scale_scratch_experts, int)
+            or scale_scratch_experts < 1
+        ):
+            raise ValueError(
+                f"scale_scratch_experts must be a positive integer, got {scale_scratch_experts!r}"
+            )
         prefixes = tuple(prefixes)
         compressed = getattr(self.manifest, "compressed_scales", frozenset())
         def encoded_scale(name):
@@ -1871,20 +1997,29 @@ class DirectWeightLoader:
             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
         local, count = last - first, len(prefixes)
-        key = count, hidden_size, local
+        backing_count = count if scale_scratch_experts is None else max(count, scale_scratch_experts)
+        key = backing_count, hidden_size, local
         if key not in scale_scratch:
             with retained_storage_context():
                 scale_scratch[key] = tuple(
                     torch.empty(shape, dtype=torch.uint8, device=self.device)
-                    for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size))
+                    for shape in (
+                        (backing_count, hidden_size // 32, 2 * local),
+                        (backing_count, local // 32, hidden_size),
+                    )
                 )
+        layer_scratch = (
+            scale_scratch[key]
+            if backing_count == count
+            else tuple(buffer[:count] for buffer in scale_scratch[key])
+        )
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
-                scale_scratch=scale_scratch[key])
+                scale_scratch=layer_scratch)
         up, gate, down = projection_names
         return self.load_mxfp4_csf_experts(prefixes, **geometry,
-            scale_scratch=scale_scratch[key], projection_names=(gate, up, down))
+            scale_scratch=layer_scratch, projection_names=(gate, up, down))
 
     def load_mxfp4_csf_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,

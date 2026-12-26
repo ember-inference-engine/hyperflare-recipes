@@ -4,7 +4,7 @@
 """Stdlib-only CPU pre-merge static gates for DeepSeek-V4.1 recipes and components.
 
 Targets the exact defect classes that previously escaped review + CPU CI and
-failed only on the 4x RTX PRO 6000 cards (Refs david/ember#2479, c138963):
+failed only on the 4x RTX PRO 6000 cards:
 
 1. Forward-trace `_Unavailable` runtime isolation (recipes `517d76ca` / fix
    `9140009a`): during subprocess forward compilation Ignition replaces

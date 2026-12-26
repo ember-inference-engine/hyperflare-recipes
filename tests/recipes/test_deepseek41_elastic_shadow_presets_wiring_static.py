@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -349,6 +350,52 @@ class TestElasticShadowPresetWiring(unittest.TestCase):
                 ep_shadow_layer_experts="k2",
             )
             self.assertEqual(p_ok._ep_shadow_layer_budgets(), self.m["presets"].preset_layer_budgets("k2"))
+
+    def test_manifest_budget_only_profile_uses_router_bias_selection(self):
+        rec = self.m["recipe"]
+        ctx_cls = self.m["context"]
+        scope = self.m["scope"]
+        ckpt = self.m["checkpoint"](repository="org/model", revision="rev-budget-only")
+        budgets = [2 if layer % 5 == 0 else 0 for layer in range(40)]
+        with tempfile.TemporaryDirectory() as tmp:
+            budget_path = Path(tmp) / "budget_only.json"
+            budget_path.write_text(json.dumps({"shadow_experts": budgets}), encoding="utf-8")
+            params = rec.DeepSeek41Parameters(
+                dp_ep=True,
+                ep_shadow_experts=2,
+                ep_shadow_profile=str(budget_path),
+            )
+            ctx = ctx_cls(checkpoint=ckpt, world_size=4, gpus=(), explicit_flags=frozenset())
+            manifest = {k: (s, v) for k, s, v in params.manifest_parameters(ctx)}
+            self.assertEqual(params._ep_shadow_layer_budgets(), tuple(budgets))
+            self.assertEqual(
+                manifest["ep_shadow_selection"],
+                (scope.TARGET_WEIGHT, "router_correction_bias"),
+            )
+            self.assertEqual(manifest["ep_shadow_layer_experts"], (scope.TARGET_WEIGHT, budgets))
+            self.assertEqual(
+                manifest["ep_shadow_profile_sha256"],
+                (scope.TARGET_WEIGHT, hashlib.sha256(budget_path.read_bytes()).hexdigest()),
+            )
+            self.assertNotIn("ep_shadow_layer_experts_preset", manifest)
+
+            routing_path = Path(tmp) / "routing_only.json"
+            routing_path.write_text(
+                json.dumps({"counts": [[1] * 384 for _ in range(40)]}),
+                encoding="utf-8",
+            )
+            routing_params = rec.DeepSeek41Parameters(
+                dp_ep=True,
+                ep_shadow_experts=2,
+                ep_shadow_profile=str(routing_path),
+            )
+            routing_manifest = {
+                k: (s, v) for k, s, v in routing_params.manifest_parameters(ctx)
+            }
+            self.assertEqual(
+                routing_manifest["ep_shadow_selection"],
+                (scope.TARGET_WEIGHT, "profile"),
+            )
 
     def test_capacity_relief_hints_remove_preset_and_profile_flags(self):
         rec = self.m["recipe"]

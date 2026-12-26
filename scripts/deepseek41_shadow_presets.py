@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +66,22 @@ def build_parser(presets) -> argparse.ArgumentParser:
     return parser
 
 
+def _write_output(path: Path, rendered: str) -> None:
+    """Write a preset file through a non-blocking regular-file descriptor."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o666)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: output path must be a regular file")
+        stream = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        stream.write(rendered.encode("utf-8"))
+
+
 def main(argv: list[str] | None = None) -> int:
     presets = _load_presets_module()
     parser = build_parser(presets)
@@ -93,8 +111,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.output is None:
         sys.stdout.write(rendered)
     else:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered, encoding="utf-8")
+        try:
+            _write_output(args.output, rendered)
+        except (OSError, ValueError) as exc:
+            print(f"deepseek41-shadow-presets: {exc}", file=sys.stderr)
+            return 2
     return 0
 
 

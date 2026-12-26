@@ -13,7 +13,10 @@ including zero-slot layers that emit an empty expert list.
 
 import argparse
 import json
+import math
+import os
 from pathlib import Path
+import stat
 import sys
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -24,6 +27,72 @@ from deepseek41_shadow_layer_budgets import LAYERS, parse_layer_budgets
 
 
 EXPERTS = 384
+MAX_COUNTS_BYTES = 128 << 20
+
+
+def _unique_object(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate JSON field {name}")
+        result[name] = value
+    return result
+
+
+def _finite_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+def _read_counts(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: counts path is not a regular file")
+        stream = os.fdopen(fd, "rb")
+        fd = None
+        with stream:
+            if before.st_size > MAX_COUNTS_BYTES:
+                raise ValueError(f"{path}: counts JSON exceeds 128 MiB")
+            raw = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw) != before.st_size:
+        raise ValueError(f"{path}: counts file size changed while reading")
+    identity = (before.st_dev, before.st_ino, before.st_size,
+                before.st_mtime_ns, before.st_ctime_ns)
+    final = (after.st_dev, after.st_ino, after.st_size,
+             after.st_mtime_ns, after.st_ctime_ns)
+    if identity != final:
+        raise ValueError(f"{path}: counts file changed while reading")
+    try:
+        current = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: counts file changed while reading: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode):
+        raise ValueError(f"{path}: counts path is not a regular file")
+    current_identity = (current.st_dev, current.st_ino, current.st_size,
+                        current.st_mtime_ns, current.st_ctime_ns)
+    if current_identity != identity:
+        raise ValueError(f"{path}: counts file changed while reading")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: counts JSON is not valid UTF-8: {exc}") from exc
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_finite_number,
+            parse_float=_finite_number,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"{path}: counts JSON nested too deeply") from exc
 
 
 def _score(load, remote):
@@ -98,7 +167,7 @@ def main():
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
     try:
-        layers = json.loads(args.counts.read_bytes())
+        layers = _read_counts(args.counts)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if not isinstance(layers, list) or len(layers) != LAYERS or not isinstance(layers[0], list):

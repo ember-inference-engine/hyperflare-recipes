@@ -36,8 +36,13 @@ def test_declaration_stages_do_not_overwrite_residuals_or_selections():
         value.fill_(42)
     for index, value in enumerate(retained):
         assert value.eq(index + 1).all()
-    assert scratch.rows(64, 1).attention.candidates.shape == (16, 16384)
-    assert scratch.rows(8, 1).attention.candidates.shape == (8, 16384)
+    from hyperflare_recipes.components.mxfp4_indexer import (
+        mxfp4_candidate_buffer_width,
+    )
+
+    candidate_width = mxfp4_candidate_buffer_width()
+    assert scratch.rows(64, 1).attention.candidates.shape == (16, candidate_width)
+    assert scratch.rows(8, 1).attention.candidates.shape == (8, candidate_width)
 
 
 @pytest.mark.parametrize("prefill,decode,narrow,dcp", [(16, 8, 0, 0), (64, 256, 0, 0),
@@ -683,7 +688,8 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
     examples = {}
     decoder_storage = Scratch.allocate(32, 48, 4, "cpu")
     verify_decoders = []
-    for batch, packed_tokens in ((8, 32), (4, 16), (1, 2)):
+    verify_cases = ((8, 32), (8, 24), (4, 16), (1, 2))
+    for batch, packed_tokens in verify_cases:
         meta = Metadata.allocate(packed_tokens, batch, 2, "cpu", samples=batch * 6, max_query_tokens=6)
         verify_decoders.append(decoder.PreparedDecoder(
             weights, None, decoder_storage.rows(packed_tokens, batch * 6), meta, pool,
@@ -691,17 +697,28 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
             session=None, name=f"ver_{batch}_{packed_tokens}", workspace=None, examples=examples,
         ))
 
-    assert len(ring_commits) == 3
-    base_ptr = ring_commits[0].data_ptr()
-    base_storage = ring_commits[0].untyped_storage()._cdata
-    for dec_v, staged, (batch, _) in zip(verify_decoders, ring_commits, ((8, 32), (4, 16), (1, 2)), strict=True):
+    assert len(ring_commits) == 4
+    compact_base_ptr = ring_commits[0].data_ptr()
+    compact_base_storage = ring_commits[0].untyped_storage()._cdata
+    for dec_v, staged, (batch, _) in zip(verify_decoders[:2], ring_commits[:2], verify_cases[:2], strict=True):
         assert dec_v.staging_shape == (40, batch, 6 * 528)
         assert dec_v.layer_staging_shape == (batch, (128 + 6) * 528)
         assert dec_v.window_commit.compact_staging is True
         assert dec_v.window_commit.staging is None
         assert staged.shape == dec_v.staging_shape and staged.is_contiguous()
-        assert staged.data_ptr() == base_ptr
-        assert staged.untyped_storage()._cdata == base_storage
+        assert staged.data_ptr() == compact_base_ptr
+        assert staged.untyped_storage()._cdata == compact_base_storage
+
+    direct_base_ptr = ring_commits[2].data_ptr()
+    direct_base_storage = ring_commits[2].untyped_storage()._cdata
+    for dec_v, staged, (batch, _) in zip(verify_decoders[2:], ring_commits[2:], verify_cases[2:], strict=True):
+        assert dec_v.staging_shape == (40, batch, (128 + 6) * 528)
+        assert dec_v.layer_staging_shape is None
+        assert dec_v.window_commit.compact_staging is False
+        assert dec_v.window_commit.staging is None
+        assert staged.shape == dec_v.staging_shape and staged.is_contiguous()
+        assert staged.data_ptr() == direct_base_ptr
+        assert staged.untyped_storage()._cdata == direct_base_storage
 
     first_verify_layers = [ws for name, _, _, ws in layer_records if name.startswith("ver_8_32.")]
     assert len(first_verify_layers) == 40
@@ -711,6 +728,13 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
         assert ws.shape == (8, (128 + 6) * 528)
         assert ws.data_ptr() == layer_base_ptr
         assert ws.untyped_storage()._cdata == layer_base_storage
+
+    direct_verify_layers = [ws for name, _, _, ws in layer_records if name.startswith("ver_1_2.")]
+    assert len(direct_verify_layers) == 40
+    for idx, ws in enumerate(direct_verify_layers):
+        assert ws.shape == (1, (128 + 6) * 528)
+        assert ws.data_ptr() == ring_commits[3][idx].data_ptr()
+        assert ws.untyped_storage()._cdata == direct_base_storage
 
     ring_commits.clear()
     for tag in ("solo_v1", "solo_v2"):

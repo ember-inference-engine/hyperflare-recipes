@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tiny synthetic-tensor CUDA parity tests (<5 MiB) for [CLAIM-B4-204]."""
+"""Tiny synthetic-tensor CUDA parity tests (<5 MiB) for speculative prologue and ring commit."""
 
 from __future__ import annotations
 

@@ -367,9 +367,12 @@ def test_sa_extended_split_packed_shapes_and_graph_count_contract():
         (8, 128),
         (16, 160),
         (16, 256),
+        (16, 128),
         (32, 320),
         (32, 512),
+        (32, 256),
         (64, 512),
+        (8, 64),
     ):
         assert expected in sa_shapes
     # Tiny B=1 (6 -> 16) and B=2 (12 -> 32) spans stay single-step without extra graphs.
@@ -542,7 +545,9 @@ def test_narrow_sa_extension_sizing_collectives_and_memory_report(monkeypatch):
     assert cfg_sa.narrow_pcie_all_reduce_tokens == cfg_sa.narrow_all_reduce_tokens == 512
 
     # Exact graph-count delta matches added Narrow SA rungs: 7 top rungs across batches
-    # (1, 2, 4, 6, 8, 16, 32) plus 5 intermediate tile-aligned midpoints for B >= 4.
+    # (1, 2, 4, 6, 8, 16, 32), 5 intermediate tile-aligned midpoints for B >= 4,
+    # 4 exact full-split-wave endpoints for B = 1, 2, 6, 32, and the 2 missing
+    # eight-rows-per-lane packed-demand rungs for B=8 (64) and B=16 (128).
     for expected in (
         (1, 16),
         (2, 32),
@@ -550,8 +555,10 @@ def test_narrow_sa_extension_sizing_collectives_and_memory_report(monkeypatch):
         (4, 64),
         (6, 48),
         (6, 96),
+        (8, 64),
         (8, 80),
         (8, 128),
+        (16, 128),
         (16, 176),
         (16, 256),
         (32, 256),
@@ -572,7 +579,7 @@ def test_narrow_sa_extension_sizing_collectives_and_memory_report(monkeypatch):
         cfg_sa.speculative_schedule,
         split_shapes=cfg_sa.narrow_split_packed_speculative_shapes,
     )
-    assert sa_n_count - base_n_count == len(sa_narrow - base_narrow) == 12
+    assert sa_n_count - base_n_count == len(sa_narrow - base_narrow) == 18
 
     # memory_report matches both `split` and `both` schedules.
     rep_split = _speculative_memory_report(cfg_sa, wide_packed_graph_count=1, narrow_graphs=sa_n_count)

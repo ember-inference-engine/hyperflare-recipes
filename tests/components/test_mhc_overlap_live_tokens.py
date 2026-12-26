@@ -533,18 +533,19 @@ def test_prepared_layer_wires_split_mhc_live_tokens_and_forwards_in_call(monkeyp
         )
         return layer, captured
 
-    # 1. Verify, tokens=512 >= 192, live_counts present, backend supported -> enabled on attn, ffn, and final post.
-    _, cap_on = _run_init_case(
-        rows=512, mode="verify", has_live_counts=True, backend_supports_live=True
-    )
-    assert len(cap_on["split_mhc"]) == 2
-    assert cap_on["split_mhc"][0].get("live_tokens_gating") is True
-    assert cap_on["split_mhc"][1].get("live_tokens_gating") is True
-    assert cap_on["post"][0].get("live_tokens_gating") is True
+    # 1. Verify, tokens >= 32 (both C=32 rows=64 and wide rows=512), live_counts present, backend supported -> enabled.
+    for active_rows in (64, 512):
+        _, cap_on = _run_init_case(
+            rows=active_rows, mode="verify", has_live_counts=True, backend_supports_live=True
+        )
+        assert len(cap_on["split_mhc"]) == 2
+        assert cap_on["split_mhc"][0].get("live_tokens_gating") is True
+        assert cap_on["split_mhc"][1].get("live_tokens_gating") is True
+        assert cap_on["post"][0].get("live_tokens_gating") is True
 
-    # 2. Below 192 tokens -> disabled.
+    # 2. Below 32 tokens -> disabled.
     _, cap_small = _run_init_case(
-        rows=64, mode="verify", has_live_counts=True, backend_supports_live=True
+        rows=16, mode="verify", has_live_counts=True, backend_supports_live=True
     )
     assert not cap_small["split_mhc"][0].get("live_tokens_gating", False)
     assert not cap_small["split_mhc"][1].get("live_tokens_gating", False)

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-stdlib CPU contract & behavioral oracle tests for [CLAIM-B4-203]:
+"""Pure-stdlib CPU contract & behavioral oracle tests for in-place target distribution:
 in-place AirTopPRenormProb / PreparedProbabilityNormalization buffer routing in
 ``speculation.py`` and zero-min-p early-exit fast paths in ``probability_normalization.py``
 (with reduction geometry / num_warps strictly unchanged from main).

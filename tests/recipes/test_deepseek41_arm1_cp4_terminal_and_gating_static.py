@@ -150,10 +150,10 @@ class TestArm1Cp4TerminalAndDraftGating(unittest.TestCase):
         self.assertTrue(eligible(128, False, True))
         self.assertFalse(eligible(64, True, True))
         self.assertFalse(eligible(64, False, False))
-        # Clamped for [32, 128]; identical to legacy max(128, 2*T//3) for T > 128.
-        self.assertEqual(bench(32), 32)
-        self.assertEqual(bench(64), 64)
-        self.assertEqual(bench(128), 128)
+        # Two-thirds partial fill across all gated capacities; identical to max(128, 2*T//3) for T >= 192.
+        self.assertEqual(bench(32), 21)
+        self.assertEqual(bench(64), 42)
+        self.assertEqual(bench(128), 85)
         self.assertEqual(bench(192), 128)
         self.assertEqual(bench(256), 170)
 
@@ -161,21 +161,42 @@ class TestArm1Cp4TerminalAndDraftGating(unittest.TestCase):
             REC_DSPARK_PATH,
             {
                 "_DRAFT_HEAD_LIVE_GATING_MIN_ROWS",
+                "_DRAFT_HEAD_BF16_SMALL_BAND_MAX_ROWS",
+                "_DRAFT_HEAD_BF16_SINGLE_TILE_BAND_MAX_ROWS",
                 "_draft_head_live_gating_enabled",
                 "_draft_head_benchmark_live_rows",
             },
         )
         head_ok = head_ns["_draft_head_live_gating_enabled"]
         head_bench = head_ns["_draft_head_benchmark_live_rows"]
+        # Quantized (MXFP8/NVFP4) heads gate every multi-row rung above 8 rows.
         self.assertFalse(head_ok(5, tensor_fp8_head=False, has_live_counts=True))
         self.assertFalse(head_ok(8, tensor_fp8_head=False, has_live_counts=True))
         self.assertTrue(head_ok(10, tensor_fp8_head=False, has_live_counts=True))
+        self.assertTrue(head_ok(40, tensor_fp8_head=False, has_live_counts=True))
         self.assertTrue(head_ok(120, tensor_fp8_head=False, has_live_counts=True))
+        self.assertTrue(head_ok(128, tensor_fp8_head=False, has_live_counts=True))
         self.assertFalse(head_ok(60, tensor_fp8_head=True, has_live_counts=True))
         self.assertFalse(head_ok(60, tensor_fp8_head=False, has_live_counts=False))
-        self.assertEqual(head_bench(10), 10)
-        self.assertEqual(head_bench(120), 120)
+        # BF16 tensor heads gate <=32 and >128 rows, skipping the 33..128 single-M-tile band.
+        self.assertFalse(head_ok(8, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertTrue(head_ok(10, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertTrue(head_ok(32, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertFalse(head_ok(33, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertFalse(head_ok(40, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertFalse(head_ok(64, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertFalse(head_ok(128, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertTrue(head_ok(129, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertTrue(head_ok(256, tensor_fp8_head=False, has_live_counts=True, bf16_tensor_head=True))
+        self.assertEqual(head_bench(10), 6)
+        self.assertEqual(head_bench(32), 21)
+        self.assertEqual(head_bench(120), 80)
+        self.assertEqual(head_bench(192), 128)
         self.assertEqual(head_bench(256), 170)
+
+        # PreparedDraft.__init__ must pass bf16_tensor_head=isinstance(head, torch.Tensor).
+        dspark_src = REC_DSPARK_PATH.read_text(encoding="utf-8")
+        self.assertIn("bf16_tensor_head=isinstance(head, torch.Tensor)", dspark_src)
 
 
 if __name__ == "__main__":

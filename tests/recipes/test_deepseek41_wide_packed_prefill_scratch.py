@@ -186,6 +186,7 @@ def test_wide_packed_prefill_output_scratch_omits_engram_logits_and_shares_stora
                 output_world=expected_world,
                 world_size=weights.shard.world_size,
                 device="cpu",
+                dp_ep=dp_ep,
             )
             assert (max_suffix_cap, max_aux_rows) == (1024, 0)
 
@@ -652,7 +653,7 @@ def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkey
     )
     assert opt_a_caps == (128, 2048)
     assert ("row_shard.boundary_suffix_in", torch.bfloat16, torch.device("cpu")) not in opt_a_examples
-    assert ("decoder.output_scratch", 128, 1, torch.device("cpu")) in opt_a_examples
+    assert ("decoder.output_scratch", 128, 1, torch.device("cpu"), False) in opt_a_examples
 
     # 2. Export 3 (`wide_packed_prefill=True`, production ascending order): pre-seeding collapses
     #    output_scratch + auxiliary + (when row_shard_dma) boundary_suffix to one slab each.

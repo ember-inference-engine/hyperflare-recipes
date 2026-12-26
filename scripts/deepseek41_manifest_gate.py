@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 import zlib
 
@@ -63,15 +64,78 @@ def _finite_number(text: str) -> float:
     return number
 
 
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _path_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (info.st_mode, *_stat_identity(info))
+
+
+def _read_snapshot(path: Path) -> bytes:
+    """Read one bounded regular-file snapshot and bind it to the named path."""
+    try:
+        lstat_before = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: export JSON cannot be read: {exc}") from exc
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"{path}: export JSON must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{path}: export JSON cannot be read: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: export JSON must be a regular file")
+        if before.st_size > MAX_EXPORT_JSON_BYTES:
+            raise ValueError(f"{path}: export JSON exceeds 128 MiB")
+        chunks = []
+        remaining = before.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"{path}: export JSON cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size:
+        raise ValueError(f"{path}: export JSON size changed while reading")
+    if _stat_identity(before) != _stat_identity(after):
+        raise ValueError(f"{path}: export JSON changed while reading")
+    try:
+        stat_after = os.stat(path)
+        lstat_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: export JSON changed while reading") from exc
+    if not stat.S_ISREG(stat_after.st_mode) or _stat_identity(stat_after) != _stat_identity(before):
+        raise ValueError(f"{path}: export JSON changed while reading")
+    if _path_identity(lstat_after) != _path_identity(lstat_before):
+        raise ValueError(f"{path}: export JSON changed while reading")
+    if stat.S_ISREG(lstat_before.st_mode) and _stat_identity(lstat_before) != _stat_identity(before):
+        raise ValueError(f"{path}: export JSON changed while reading")
+    if stat.S_ISLNK(lstat_before.st_mode):
+        try:
+            stat_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"{path}: export JSON changed while reading") from exc
+        if (
+            not stat.S_ISREG(stat_final.st_mode)
+            or _stat_identity(stat_final) != _stat_identity(before)
+        ):
+            raise ValueError(f"{path}: export JSON changed while reading")
+    return raw
+
+
 def read_export_json(path: Path):
     """Return the parsed document and the same raw snapshot for receipt hashing."""
-    with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size > MAX_EXPORT_JSON_BYTES:
-            raise ValueError(f"{path}: export JSON exceeds 128 MiB")
-        raw = stream.read(size + 1)
-        if len(raw) != size:
-            raise ValueError(f"{path}: export JSON size changed while reading")
+    raw = _read_snapshot(path)
     data = raw
     if path.suffix == ".gz":
         with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
@@ -106,12 +170,22 @@ def main(argv: list[str] | None = None) -> int:
         "--num-layers", type=int, default=_gate.DEFAULT_NUM_LAYERS,
         help="number of DeepSeek V4.1 main MoE layers in the manifest",
     )
+    csf = parser.add_mutually_exclusive_group()
+    csf.add_argument(
+        "--csf", dest="csf", action="store_true", default=None,
+        help="require CSF shadow capacities when metadata omits expert_scale_compression",
+    )
+    csf.add_argument(
+        "--no-csf", dest="csf", action="store_false",
+        help="require native shadow metadata when metadata omits expert_scale_compression",
+    )
     args = parser.parse_args(argv)
     try:
         payload = read_export_json(args.manifest)[0]
         export_argv = _read_argv(args.argv) if args.argv is not None else None
         report = audit_export_manifest(
             payload, argv=export_argv, num_layers=args.num_layers,
+            require_csf_capacities=args.csf,
         ).as_dict()
     except (OSError, ValueError, EOFError, zlib.error) as exc:
         print(f"manifest-gate: {exc}", file=sys.stderr)

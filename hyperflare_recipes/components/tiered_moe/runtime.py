@@ -8,13 +8,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import hashlib
+import os
 from pathlib import Path
+import stat
 from typing import Any
 
 from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.tiered_moe.csf_sentinel_zero import exclude_csf_active_ids
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
     _op_join_predict,
@@ -42,12 +45,87 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     trellis_min_dummy_pool_bytes,
     validate_offload_checkpoint,
 )
+from hyperflare_recipes.components.tiered_moe.zero_roles import zero_state_tensors
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 from ignition.components import async_transfer
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+def _snapshot_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _hash_checkpoint_shard_snapshot(
+    path: Path,
+    *,
+    label: str = "tiered-MoE checkpoint shard",
+) -> str:
+    """Hash one local checkpoint shard from a bounded, non-symlink regular-file snapshot."""
+    try:
+        entry_before = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{label} at {path} cannot be read: {exc}") from exc
+    if not stat.S_ISREG(entry_before.st_mode):
+        raise ValueError(f"{label} at {path} must be a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{label} at {path} cannot be read: {exc}") from exc
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{label} at {path} must be a regular file")
+            if _snapshot_identity(before) != _snapshot_identity(entry_before):
+                raise ValueError(f"{label} at {path} changed while hashing")
+            remaining = before.st_size + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"{label} at {path} cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if (
+        total != before.st_size
+        or _snapshot_identity(before) != _snapshot_identity(after)
+    ):
+        raise ValueError(f"{label} at {path} changed while hashing")
+    try:
+        target = os.stat(path)
+        current = os.lstat(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{label} at {path} changed while hashing") from exc
+    if (
+        not stat.S_ISREG(target.st_mode)
+        or _snapshot_identity(target) != _snapshot_identity(before)
+        or not stat.S_ISREG(current.st_mode)
+        or (current.st_mode, *_snapshot_identity(current))
+        != (entry_before.st_mode, *_snapshot_identity(entry_before))
+        or _snapshot_identity(current) != _snapshot_identity(before)
+    ):
+        raise ValueError(f"{label} at {path} changed while hashing")
+    return digest.hexdigest()
 
 
 def direct_pool_nvfp4_slab_compatible(
@@ -411,6 +489,19 @@ class TieredMoeRuntime:
             self.prefill_wave_rslots,
             self.prefill_wave_n_cmds,
         )
+        # Persistent -1 sentinel state must remain stored in the exported core
+        # image: these ranges are not zero-initialized and export zeroes omitted
+        # zero_ranges at load.
+        self.zero_range_sentinel_tensors: tuple[torch.Tensor, ...] = (
+            self.vram_owner,
+            self.vram_slot_comp,
+            self.ram_owner,
+            self.ram_slot_comp,
+            self.prefill_slot_map,
+            self.prefill_wave_slots,
+            self.prefill_wave_comp,
+            self.prefill_wave_rslots,
+        )
 
         if config.predictor_mode == "learned":
             d_model = schema_info["d_model"]
@@ -736,7 +827,12 @@ class TieredMoeRuntime:
         buffers["tiered_moe_init_status"] = self.init_status
 
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
-        """Exclude runtime-initialized staging and scratch buffers from the exported core snapshot."""
+        """Exclude runtime-initialized staging and scratch buffers from the exported core snapshot.
+
+        Persistent ``-1`` sentinel state listed in ``zero_range_sentinel_tensors``
+        stays stored: the exporter zeroes omitted ranges at load, which would
+        replace those initial sentinels with zero.
+        """
         tensors: list[torch.Tensor] = []
         if self.is_trellis_p8:
             assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
@@ -758,7 +854,11 @@ class TieredMoeRuntime:
                 tensors.append(self.stg_csf_exp_w2s)
             if self.stg_csf_active_ids is not None:
                 tensors.append(self.stg_csf_active_ids)
+        tensors.extend(zero_state_tensors(self))
         tensors.extend((
+            self.device_completions, self.comp_slot_expected, self.dir_meta, self.init_status,
+            self.inflight_is_bypass, self.inflight_cookie, self.ram_inflight_cookie, self.admit_score,
+            self.active_count, self.gather_src_slots, self.wait_cookies,
             *self.prefill_wave_tensors,
             self.wait_n_cmds,
             self.feat_scratch, self.logits_scratch, self.shadow_state, self.shadow_kv_cache,
@@ -768,7 +868,13 @@ class TieredMoeRuntime:
             self.vram_slot_n_cmds, self.ram_slot_n_cmds, self.inflight_n_cmds, self.ram_inflight_n_cmds,
             self.ram_slot_format, self.vram_slot_needs_unpack,
         ))
-        return tuple((t.data_ptr(), t.numel() * t.element_size()) for t in tensors)
+        sentinel_ids = {id(tensor) for tensor in self.zero_range_sentinel_tensors}
+        selected = exclude_csf_active_ids(tensors, self.stg_csf_active_ids)
+        return tuple(
+            (t.data_ptr(), t.numel() * t.element_size())
+            for t in selected
+            if id(t) not in sentinel_ids
+        )
 
     def async_transfer_channel(self) -> AsyncTransferChannel:
         """Build the Helios Execution.async_transfers manifest entry."""
@@ -1267,8 +1373,6 @@ class TieredMoeAttachment:
         qualifying for blind canonical segment reuse.
         """
         from concurrent.futures import ThreadPoolExecutor
-        import hashlib
-        import os
 
         shards = getattr(manifest, "shards", None)
         if not shards:
@@ -1295,27 +1399,43 @@ class TieredMoeAttachment:
                     if not isinstance(remote_sha, str) or len(remote_sha) < 32:
                         return None
                     resolved_entries.append((rel, hdr, None, remote_sha))
-                elif full_path.is_file():
-                    resolved_entries.append((rel, hdr, full_path, None))
                 else:
-                    return None
+                    try:
+                        entry = os.lstat(full_path)
+                    except FileNotFoundError:
+                        return None
+                    except OSError as exc:
+                        raise ValueError(
+                            f"tiered-MoE checkpoint shard at {full_path} cannot be read: {exc}"
+                        ) from exc
+                    if not stat.S_ISREG(entry.st_mode):
+                        raise ValueError(
+                            f"tiered-MoE checkpoint shard at {full_path} must be a regular file"
+                        )
+                    resolved_entries.append((rel, hdr, full_path, None))
 
             local_indices = [i for i, entry in enumerate(resolved_entries) if entry[2] is not None]
             local_digests: dict[int, str] = {}
             if local_indices:
-                def _hash_one(idx: int) -> tuple[int, str]:
+                def _hash_one(idx: int) -> tuple[int, str | None]:
                     path = resolved_entries[idx][2]
                     assert path is not None
-                    with path.open("rb") as fh:
-                        return idx, hashlib.file_digest(fh, "sha256").hexdigest()
+                    try:
+                        return idx, _hash_checkpoint_shard_snapshot(path)
+                    except FileNotFoundError:
+                        return idx, None
 
                 if len(local_indices) == 1:
                     i0, d0 = _hash_one(local_indices[0])
+                    if d0 is None:
+                        return None
                     local_digests[i0] = d0
                 else:
                     workers = min(len(local_indices), max(2, min(16, os.cpu_count() or 4)))
                     with ThreadPoolExecutor(max_workers=workers) as pool:
                         for idx, digest in pool.map(_hash_one, local_indices):
+                            if digest is None:
+                                return None
                             local_digests[idx] = digest
 
             combined = hashlib.sha256()

@@ -355,6 +355,42 @@ def test_compressor_preseed_handles_both_legacy_and_fused_vg_layouts(monkeypatch
         assert ("compressor.vg.r2", torch.float32, torch.device("cpu")) not in examples
 
 
+@pytest.mark.parametrize("fused_vg", [False, True])
+def test_non_cp_compressor_preseed_uses_single_max_slab(monkeypatch, fused_vg):
+    """Non-CP catalogs pre-seed compressor roles at the max packed/prefill capacity."""
+    monkeypatch.setattr(bootstrap, "_uses_fused_compressor_vg", lambda: fused_vg)
+    examples: dict = {}
+    bootstrap._preseed_decoder_suffix_examples(
+        examples,
+        prefill_capacities=(128, 256),
+        packed_prefill_shapes=((4, 64, 256), (8, 64, 512)),
+        decoder_start=20,
+        output_world=1,
+        world_size=1,
+        device="cpu",
+        compress_ratios=(0, 0) + (2,) * 18 + (1,) * 20,
+    )
+    assert examples[("compressor.values.r1", torch.bfloat16, torch.device("cpu"))].shape == (512, 512)
+    assert examples[("compressor.output", torch.bfloat16, torch.device("cpu"))].shape == (512, 512)
+    assert not any(
+        isinstance(key, tuple) and key[0].startswith("cp_ep.") for key in examples
+    )
+    preseeded_storages = _storage_bytes_by_id(examples)
+
+    # Smaller and equal later graph declarations must all reuse the pre-seeded slabs.
+    for tokens in (128, 256, 512):
+        declaration_tensor(examples, "compressor.values.r1", (tokens, 512), torch.bfloat16, "cpu")
+        if fused_vg:
+            declaration_tensor(examples, "compressor.vg.r2", (tokens, 1024), torch.float32, "cpu")
+        else:
+            declaration_tensor(examples, "compressor.values.r2", (tokens, 512), torch.float32, "cpu")
+            declaration_tensor(examples, "compressor.gates", (tokens, 512), torch.float32, "cpu")
+        declaration_tensor(examples, "compressor.output", (tokens, 512), torch.bfloat16, "cpu")
+        declaration_tensor(examples, "compressor.emitted", (tokens,), torch.bool, "cpu")
+        declaration_tensor(examples, "compressor.slots", (tokens,), torch.int64, "cpu")
+    assert _storage_bytes_by_id(examples) == preseeded_storages
+
+
 def test_max_dp_ep_routed_tokens_exact_sizing_and_single_slab():
     """_max_dp_ep_routed_tokens captures dual-TBO vs single-strip hetero caps with zero over-allocation."""
     # Combined dual-TBO (prefill4096 uses 2x2048 -> 8192) + single-strip hetero (terminal_prefill / coexec -> 16384).

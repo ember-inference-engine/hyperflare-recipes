@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce, order_barrier
 from .draft_sampling import (
     DRAFT_CANDIDATES,
     PreparedDraftBlockBroadcast,
@@ -247,6 +247,26 @@ def _supports_compact_chunked_head(decoder_factory) -> bool:
     except (TypeError, ValueError):
         return False
     return has_param and bool(getattr(target, "supports_compact_chunked_head", False))
+
+
+def _supports_deferred_overlap_head(decoder) -> bool:
+    """Return whether ``decoder`` supports deferred monolithic target-head projection."""
+    return bool(
+        decoder is not None
+        and getattr(decoder, "supports_deferred_head", False)
+        and callable(getattr(decoder, "project_deferred_head", None))
+    )
+
+
+def _context_overlap_dependency(pending_context, *, main_only: bool) -> torch.Tensor | None:
+    """Return the mutated auxiliary-stream output tensor for TorchInductor head ordering."""
+    if not isinstance(pending_context, tuple):
+        return None
+    index = 1 if main_only else 4
+    if len(pending_context) <= index:
+        return None
+    dep = pending_context[index]
+    return dep if isinstance(dep, torch.Tensor) else None
 
 
 def _dense_head_chunk_batch(batch: int, width: int) -> int | None:
@@ -2170,7 +2190,16 @@ class PreparedParallelDraftRound:
         compact_chunk_rows = getattr(self, "compact_chunk_rows", None)
         inplace_compact = bool(getattr(self, "use_inplace_compact_target", False))
         staged_logprobs = getattr(self, "staged_logprobs", None)
-        if chunk_batch is not None or compact_chunk_batch is not None:
+        overlap_ctx = bool(getattr(self, "overlap_context", False))
+        overlap_ctx_main = bool(not overlap_ctx and getattr(self, "overlap_context_main", False))
+        defer_overlap_head = bool(
+            chunk_batch is None
+            and compact_chunk_batch is None
+            and getattr(self, "context", None) is not None
+            and (overlap_ctx or overlap_ctx_main)
+            and _supports_deferred_overlap_head(self.decoder)
+        )
+        if chunk_batch is not None or compact_chunk_batch is not None or defer_overlap_head:
             decoder_kw["defer_head"] = True
         if decoder_kw:
             hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
@@ -2178,10 +2207,16 @@ class PreparedParallelDraftRound:
             hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))
-        if getattr(self, "overlap_context", False):
+        if overlap_ctx:
             pending_context = self.context.start_prepare(auxiliary, metadata)
-        elif getattr(self, "overlap_context_main", False):
+        elif overlap_ctx_main:
             pending_context = self.context.start_prepare_main(auxiliary, metadata)
+        if pending_context is not None and decoder_kw.get("defer_head"):
+            ctx_dep = _context_overlap_dependency(pending_context, main_only=overlap_ctx_main)
+            if ctx_dep is not None and isinstance(hidden, torch.Tensor):
+                order_barrier(hidden, [ctx_dep])
+        if defer_overlap_head:
+            hidden, logits = self.decoder.project_deferred_head(hidden, metadata)
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         draft_scale_kwargs = (
             {"draft_block_scales": proposal.probability_block_scales}
@@ -2319,6 +2354,7 @@ class PreparedParallelDraftRound:
                     token_capacity=self.target_token_capacity,
                     chunk_rows=compact_chunk_rows,
                     buffers=chunk_bufs,
+                    zero_tail=not head_live_gating,
                 )
                 proj_kwargs = {"live_tokens": chunk_bufs["live_tokens"]} if head_live_gating else {}
                 self.decoder.project_head(chunk_bufs["hidden"], output=chunk_logits, **proj_kwargs)

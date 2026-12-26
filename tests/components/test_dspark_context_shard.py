@@ -1091,3 +1091,192 @@ def test_prepared_context_roce_main_proj_overlap_and_fx_ordering(monkeypatch):
     assert unsharded_ctx.can_overlap_main() is False
     with pytest.raises(RuntimeError, match="overlapped DSpark main projection"):
         unsharded_ctx.start_prepare_main(auxiliary)
+
+
+def _recording_cpu_context_ops(monkeypatch):
+    recorded = {
+        "proj_sources": [],
+        "proj_outputs": [],
+        "norm_sources": [],
+        "norm_outputs": [],
+    }
+
+    class _RecordingProjection(_CpuLinearProjection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            source = args[0] if args else kwargs["source"]
+            output = args[2] if len(args) > 2 else kwargs["output"]
+            recorded["proj_sources"].append(source)
+            recorded["proj_outputs"].append(output)
+
+    class _RecordingRMSNorm(_CpuRMSNorm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            source = args[0] if args else kwargs["source"]
+            output = args[2] if len(args) > 2 else kwargs["output"]
+            recorded["norm_sources"].append(source)
+            recorded["norm_outputs"].append(output)
+
+    monkeypatch.setattr(dspark, "QuantizedProjection", _RecordingProjection)
+    monkeypatch.setattr(dspark, "PreparedRMSNorm", _RecordingRMSNorm)
+    monkeypatch.setattr(dspark, "Rotary", _CpuRotary)
+    monkeypatch.setattr(dspark, "PreparedCompressedCacheWriter", _CpuSwaWriter)
+    monkeypatch.setattr(collectives, "PreparedAllGather", _SimPreparedAllGather)
+    monkeypatch.setattr(
+        collectives, "_roce", lambda runtime: bool(getattr(runtime, "roce", False))
+    )
+    return recorded
+
+
+def _recording_prepared_context(
+    monkeypatch, *, hidden, layers, tokens, world_size=1, sharded=False, examples=None
+):
+    recorded = _recording_cpu_context_ops(monkeypatch)
+    config = _deepseek41_config(hidden_size=hidden)
+    aux_width = 3 * hidden
+    full_main = (
+        torch.randn((hidden, aux_width), dtype=torch.float32) * 0.01
+    ).to(torch.bfloat16)
+    context_kv = (
+        torch.randn((layers * 512, hidden), dtype=torch.float32) * 0.01
+    ).to(torch.bfloat16)
+    main_norm = torch.ones(hidden, dtype=torch.bfloat16)
+    kv_norms = tuple(torch.ones(512, dtype=torch.bfloat16) for _ in range(layers))
+    auxiliary = torch.randn((tokens, aux_width), dtype=torch.bfloat16)
+    metadata = Metadata.allocate(tokens, 1, 2, "cpu")
+    metadata.starts.fill_(0)
+    metadata.state_rows.fill_(0)
+    metadata.requests.fill_(0)
+    metadata.positions.copy_(torch.arange(tokens, dtype=torch.int64))
+    weights = _make_synthetic_weights(
+        config,
+        hidden=hidden,
+        world_size=world_size,
+        rank=0,
+        full_main=full_main,
+        context_kv=context_kv,
+        main_norm=main_norm,
+        kv_norms=kv_norms,
+        sharded=sharded,
+    )
+    runtime = (
+        _SimulatedGatherRuntime(world_size, max_batch_size=128) if sharded else None
+    )
+    context = dspark.PreparedContext(
+        weights,
+        auxiliary,
+        metadata,
+        ContinuationPool.allocate(config, 6, 2, "cpu", dspark=True),
+        session=None,
+        name=f"views.{hidden}.{layers}",
+        workspace=None,
+        runtime=runtime,
+        examples=examples,
+    )
+    return context, recorded
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wide_fallback",
+        "sharded_narrow_fallback",
+        "small_dedicated_fallback",
+        "routed_reuse",
+    ],
+)
+def test_prepared_context_materialize_views_all_paths(monkeypatch, case):
+    tokens = 4
+    if case == "wide_fallback":
+        hidden, layers = 1024, 1
+        context, recorded = _recording_prepared_context(
+            monkeypatch, hidden=hidden, layers=layers, tokens=tokens
+        )
+        projected = recorded["norm_sources"][0]
+        main = recorded["norm_outputs"][0]
+        kv = recorded["proj_outputs"][1]
+        normalized = recorded["norm_outputs"][1]
+        assert projected.shape == main.shape == (tokens, hidden)
+        assert kv.shape == normalized.shape == (tokens, 512)
+        assert kv.untyped_storage().data_ptr() == projected.untyped_storage().data_ptr()
+        assert (
+            normalized.untyped_storage().data_ptr()
+            == projected.untyped_storage().data_ptr()
+        )
+        assert main.untyped_storage().data_ptr() != projected.untyped_storage().data_ptr()
+        assert kv.storage_offset() == 0
+        assert normalized.storage_offset() == tokens * 512
+    elif case == "sharded_narrow_fallback":
+        hidden, layers, world_size = 1024, 1, 4
+        context, recorded = _recording_prepared_context(
+            monkeypatch,
+            hidden=hidden,
+            layers=layers,
+            tokens=tokens,
+            world_size=world_size,
+            sharded=True,
+        )
+        local_projected = recorded["proj_outputs"][0]
+        projected = recorded["norm_sources"][0]
+        main = recorded["norm_outputs"][0]
+        kv = recorded["proj_outputs"][1]
+        normalized = recorded["norm_outputs"][1]
+        assert local_projected.shape == (tokens, hidden // world_size)
+        assert local_projected.storage_offset() == 0
+        assert (
+            local_projected.untyped_storage().data_ptr()
+            == main.untyped_storage().data_ptr()
+        )
+        assert projected.shape == main.shape == (tokens, hidden)
+        assert kv.untyped_storage().data_ptr() == projected.untyped_storage().data_ptr()
+        assert (
+            normalized.untyped_storage().data_ptr()
+            == projected.untyped_storage().data_ptr()
+        )
+        assert normalized.storage_offset() == tokens * 512
+    elif case == "small_dedicated_fallback":
+        hidden, layers = 512, 3
+        context, recorded = _recording_prepared_context(
+            monkeypatch, hidden=hidden, layers=layers, tokens=tokens
+        )
+        projected = recorded["norm_sources"][0]
+        main = recorded["norm_outputs"][0]
+        kv = recorded["proj_outputs"][1]
+        normalized = recorded["norm_outputs"][1]
+        assert projected.shape == main.shape == (tokens, hidden)
+        assert kv.shape == (tokens, layers * 512)
+        assert normalized.shape == (tokens, 512)
+        assert kv.untyped_storage().data_ptr() != projected.untyped_storage().data_ptr()
+        assert kv.untyped_storage().data_ptr() != main.untyped_storage().data_ptr()
+        assert (
+            normalized.untyped_storage().data_ptr()
+            == projected.untyped_storage().data_ptr()
+        )
+    else:
+        hidden, layers = 1024, 1
+        routed = torch.zeros((2 * tokens * hidden,), dtype=torch.bfloat16)
+        examples = {
+            ("dp_ep.routed", torch.bfloat16, torch.device("cpu")): routed
+        }
+        context, recorded = _recording_prepared_context(
+            monkeypatch,
+            hidden=hidden,
+            layers=layers,
+            tokens=tokens,
+            examples=examples,
+        )
+        projected = recorded["norm_sources"][0]
+        main = recorded["norm_outputs"][0]
+        kv = recorded["proj_outputs"][1]
+        normalized = recorded["norm_outputs"][1]
+        routed_ptr = routed.untyped_storage().data_ptr()
+        assert projected.untyped_storage().data_ptr() == routed_ptr
+        assert main.untyped_storage().data_ptr() == routed_ptr
+        assert kv.untyped_storage().data_ptr() == routed_ptr
+        assert normalized.untyped_storage().data_ptr() == routed_ptr
+        assert projected.storage_offset() == 0
+        assert main.storage_offset() == tokens * hidden
+        assert kv.storage_offset() == 0
+        assert normalized.storage_offset() == tokens * 512
+        assert projected.shape == main.shape == (tokens, hidden)
+        assert kv.shape == normalized.shape == (tokens, 512)

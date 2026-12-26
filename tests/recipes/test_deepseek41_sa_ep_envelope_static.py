@@ -40,10 +40,13 @@ def _load_config_helpers() -> dict:
         "DP_EP_VERIFY_TBO_MIN_TOKENS",
         "_MAX_SPLIT_VERIFY_RUNGS_PER_BATCH",
         "_SA_INTERMEDIATE_RUNG_MIN_DELTA",
+        "_SA_DEMAND_ROWS_PER_LANE",
+        "_SA_DEMAND_RUNG_BATCHES",
         "_align_up",
         "_narrow_aligned_midpoint",
         "_split_packed_shapes",
         "sa_extended_split_packed_shapes",
+        "sa_demand_aligned_split_packed_shapes",
         "_ep_channel_bytes",
         "can_alias_draft_ep_collective",
         "dp_ep_collective_bytes",
@@ -110,6 +113,7 @@ def _load_recipe_and_bootstrap_methods(cfg_ns: dict) -> dict:
         "DP_EP_VERIFY_TBO_MIN_TOKENS": cfg_ns["DP_EP_VERIFY_TBO_MIN_TOKENS"],
         "_split_packed_shapes": cfg_ns["_split_packed_shapes"],
         "_sa_extended_split_packed_shapes": cfg_ns["sa_extended_split_packed_shapes"],
+        "_sa_demand_aligned_split_packed_shapes": cfg_ns["sa_demand_aligned_split_packed_shapes"],
         "__package__": "hyperflare_recipes.recipes.deepseek41",
     }
     exec(compile(ast.Module(body=rec_nodes + boot_nodes, type_ignores=[]), "envelopes.py", "exec"), ns)
@@ -158,6 +162,9 @@ class TestSaExtendedEpTokenEnvelopeStatic(unittest.TestCase):
         stub_hr_ds = types.ModuleType("hyperflare_recipes.recipes.deepseek41")
         stub_hr_cfg = types.ModuleType("hyperflare_recipes.recipes.deepseek41.config")
         stub_hr_cfg.sa_extended_split_packed_shapes = self.cfg_ns["sa_extended_split_packed_shapes"]
+        stub_hr_cfg.sa_demand_aligned_split_packed_shapes = self.cfg_ns[
+            "sa_demand_aligned_split_packed_shapes"
+        ]
 
         inject = {
             "ignition": stub_ignition,

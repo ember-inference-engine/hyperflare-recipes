@@ -501,6 +501,25 @@ class SM103ExpertMoverRuntime:
             torch.zeros((tier.rows,), dtype=torch.int32, device=self.device),
         )
 
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Exclude zero-initialized queue and predictor state from the exported core.
+
+        ``queue_header`` stores the ring mask, ``born`` stores resident sentinel bits,
+        ``layer_descs``/predictor ``state`` store 64-bit pointers, and the control
+        region is host-mapped, so those stay stored. The ring payload, swap scratch,
+        and per-layer zero scores/last_seen/cooldown tables are runtime-initialized
+        zero bytes safe to zero-fill at load.
+        """
+        tensors: list[torch.Tensor] = [self.queue_ring]
+        if self.csf_swap_scratch is not None:
+            tensors.append(self.csf_swap_scratch)
+        for binding in self.predictor_bindings:
+            tensors.extend((binding.scores, binding.last_seen, binding.cooldown))
+        return tuple(
+            (tensor.data_ptr(), tensor.numel() * tensor.element_size())
+            for tensor in tensors
+        )
+
     def attach_predictors(self, config: PredictorConfig | None = None) -> tuple[PredictorLayerBinding, ...]:
         """Allocate per-layer GPU predictor tables and bind them to each MegaMoeDynamicHostTier."""
         if self.predictor_bindings:

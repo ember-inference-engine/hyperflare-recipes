@@ -104,6 +104,68 @@ def test_slice_encoded_bases_matches_strip_pack_bit_for_bit():
         decoder._slice_encoded_bases((vals, srows, smma), 0, 64)
 
 
+def test_shared_strip_encoded_bases_pads_partial_tail_bit_exact():
+    """Partial 128-aligned tail strips reuse real MXFP8 bases and pad neutral zero rows."""
+    tokens, strip, tail, hidden = 320, 256, 64, 512
+    vals = torch.randint(0, 255, (tokens, hidden), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scales = torch.randint(100, 140, (tokens, hidden // 32), dtype=torch.uint8)
+    srows = scales.view(1, tokens, hidden // 32)
+    smma = mhc_overlap.pack_mxfp8_scale_mma(scales, hidden)
+    # Pin the producer packing contract: the partial source M-tile (rows 256..319
+    # real, 320..383 padded) must carry neutral 127 scales on padded rows, matching
+    # explicit 127-row padding before swizzle.
+    padded_scales = torch.full((384, hidden // 32), 127, dtype=torch.uint8)
+    padded_scales[:tokens] = scales
+    assert torch.equal(smma, mhc_overlap.pack_mxfp8_scale_mma(padded_scales, hidden))
+    bases = (vals, srows, smma)
+
+    full = decoder._slice_dp_ep_shared_encoded_bases(bases, 0, strip, strip)
+    ref_full = decoder._slice_encoded_bases(bases, 0, strip)
+    for got, ref in zip(full, ref_full, strict=True):
+        assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
+
+    padded = decoder._slice_dp_ep_shared_encoded_bases(bases, strip, tail, strip)
+    pv, psr, psm = padded
+    assert pv.shape == (strip, hidden) and pv.is_contiguous()
+    assert psr.shape == (1, tail, hidden // 32) and psr.is_contiguous()
+    assert psr.untyped_storage().data_ptr() == srows.untyped_storage().data_ptr()
+    assert psm.shape == (1, strip // 128, hidden // 128, 32, 4, 4) and psm.is_contiguous()
+    assert torch.equal(pv[:tail].view(torch.uint8), vals[strip:strip + tail].view(torch.uint8))
+    assert torch.equal(pv[tail:].view(torch.uint8), torch.zeros_like(pv[tail:]).view(torch.uint8))
+    assert torch.equal(psr, srows[:, strip:strip + tail])
+    assert torch.equal(psm[:, :1], smma[:, strip // 128:strip // 128 + 1])
+    assert torch.all(psm[:, 1:] == 127)
+
+    # When the real tail already spans all required 128-row tiles, no MMA-scale
+    # padding is needed and the padded base stays a zero-copy view.
+    tokens_2, tail_2 = 456, 200
+    vals_2 = torch.randint(0, 255, (tokens_2, hidden), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scales_2 = torch.randint(100, 140, (tokens_2, hidden // 32), dtype=torch.uint8)
+    srows_2 = scales_2.view(1, tokens_2, hidden // 32)
+    smma_2 = mhc_overlap.pack_mxfp8_scale_mma(scales_2, hidden)
+    padded_scales_2 = torch.full((512, hidden // 32), 127, dtype=torch.uint8)
+    padded_scales_2[:tokens_2] = scales_2
+    assert torch.equal(smma_2, mhc_overlap.pack_mxfp8_scale_mma(padded_scales_2, hidden))
+    pv_2, psr_2, psm_2 = decoder._slice_dp_ep_shared_encoded_bases(
+        (vals_2, srows_2, smma_2), strip, tail_2, strip
+    )
+    assert pv_2.shape == (strip, hidden) and pv_2.is_contiguous()
+    assert psr_2.shape == (1, tail_2, hidden // 32)
+    assert psm_2.shape == (1, 2, hidden // 128, 32, 4, 4) and psm_2.is_contiguous()
+    assert psm_2.untyped_storage().data_ptr() == smma_2.untyped_storage().data_ptr()
+    assert torch.equal(pv_2[:tail_2].view(torch.uint8), vals_2[strip:].view(torch.uint8))
+    assert torch.all(pv_2[tail_2:].view(torch.uint8) == 0)
+    assert torch.equal(psr_2, srows_2[:, strip:strip + tail_2])
+    assert torch.equal(psm_2, smma_2[:, 2:4])
+
+    with pytest.raises(ValueError, match="multiple of 128"):
+        decoder._slice_dp_ep_shared_encoded_bases(bases, strip, tail, strip - 64)
+    with pytest.raises(ValueError, match="must be 128-row aligned"):
+        decoder._slice_dp_ep_shared_encoded_bases(bases, strip - 32, tail, strip)
+    with pytest.raises(ValueError, match="do not cover tail slice"):
+        decoder._slice_dp_ep_shared_encoded_bases(bases, strip, 100, strip)
+
+
 def _build_prepared_layer_for_split_mhc(
     monkeypatch,
     *,
@@ -310,14 +372,14 @@ def test_prepared_layer_wires_ffn_shared_prequant_for_wide_dp_ep_and_narrow_tp4(
     assert cap_2s["split_mhc"][1]["emit_mxfp8_mma"] is True
     assert cap_2s["mlp"][0]["encoded"] is marker
 
-    # 3. Wide DP4-EP4 2-strip with padded tail (320, strip=256): disables shared prequant cleanly.
+    # 3. Wide DP4-EP4 2-strip with padded tail (320, strip=256): enables shared prequant with padded tail slices.
     layer_tail, cap_tail = _build_prepared_layer_for_split_mhc(
         monkeypatch, rows=320, dp_ep=True, shared_encoded_marker=marker, ep_max_local_tokens=256
     )
     assert layer_tail.ep_num_strips == 2
-    assert layer_tail.shared_uses_prequant is False
-    assert "emit_mxfp8" not in cap_tail["split_mhc"][1]
-    assert "encoded" not in cap_tail["mlp"][0]
+    assert layer_tail.shared_uses_prequant is True
+    assert cap_tail["split_mhc"][1]["emit_mxfp8_mma"] is True
+    assert cap_tail["mlp"][0]["encoded"] is marker
 
     # 4. Narrow TP4 with fused mHC AR (use_fused_mhc=True): passes emit_mxfp8=True (no emit_mxfp8_mma) to fused mHC.
     layer_fused, cap_fused = _build_prepared_layer_for_split_mhc(
@@ -488,6 +550,125 @@ def test_dp_ep_split_mhc_runtime_forwards_prequant_bases_single_and_tbo(native_m
         assert torch.equal(bases[0].view(torch.uint8), v_raw[start:end])
         assert torch.equal(bases[1], s_raw[start:end].view(1, 128, hidden // 32))
         assert torch.equal(bases[2], smma_raw[:, strip_idx : strip_idx + 1])
+
+
+def test_dp_ep_ffn_padded_tail_forwards_padded_shared_encoded_bases():
+    """Multi-strip DP-EP FFN forwards full slices and a 128-row-aligned padded tail base."""
+    tokens, strip, tail, hidden = 320, 256, 64, 512
+    norm = torch.randn((tokens, hidden), dtype=torch.bfloat16)
+    vals = torch.randint(0, 255, (tokens, hidden), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scales = torch.randint(100, 140, (tokens, hidden // 32), dtype=torch.uint8)
+    srows = scales.view(1, tokens, hidden // 32)
+    smma = mhc_overlap.pack_mxfp8_scale_mma(scales, hidden)
+    ids = torch.zeros((tokens, 4), dtype=torch.int32)
+    weights = torch.ones((tokens, 4), dtype=torch.float32)
+    seen = []
+
+    class _FakeEp:
+        ep_valid_tokens = None
+
+        def start_dispatch(self, source, route_ids, route_weights, **kw):
+            return (source, route_ids, route_weights)
+
+        def finish_dispatch(self, pending, **kw):
+            source, route_ids, route_weights = pending
+            return source, None, route_ids, route_weights
+
+        def combine(self, ep_out, *, addend=None, live_local=None):
+            return addend
+
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.ep_num_strips = 2
+    layer.ep_strip_tokens = strip
+    layer.ep_tail_live = torch.tensor([tail], dtype=torch.int32)
+    layer.ep_a2a = _FakeEp()
+    layer.experts = lambda v, i, w, **kw: torch.zeros((v.shape[0], hidden), dtype=torch.bfloat16)
+
+    def _record_shared(x, **kw):
+        seen.append((x.shape[0], kw.get("encoded_bases")))
+        return torch.zeros((x.shape[0], hidden), dtype=torch.bfloat16)
+
+    _record_shared.accepts_live_tokens = False
+    layer.shared = _record_shared
+    out = layer._run_dp_ep_ffn(norm, ids, weights, shared_encoded_bases=(vals, srows, smma))
+    assert out.shape == (tokens, hidden)
+    assert [rows for rows, _ in seen] == [strip, strip]
+    assert torch.equal(seen[0][1][0].view(torch.uint8), vals[:strip].view(torch.uint8))
+    tail_vals, tail_srows, tail_smma = seen[1][1]
+    assert torch.equal(tail_vals[:tail].view(torch.uint8), vals[strip:].view(torch.uint8))
+    assert torch.all(tail_vals[tail:].view(torch.uint8) == 0)
+    assert tail_srows.shape == (1, tail, hidden // 32)
+    assert torch.equal(tail_srows, srows[:, strip:])
+    assert tail_srows.untyped_storage().data_ptr() == srows.untyped_storage().data_ptr()
+    assert torch.equal(tail_smma[:, :1], smma[:, strip // 128:strip // 128 + 1])
+    assert torch.all(tail_smma[:, 1:] == 127)
+
+
+def test_dp_ep_tbo_padded_tail_forwards_padded_shared_encoded_bases():
+    """Single- and dual-channel TBO tail strips also receive padded shared encoded bases."""
+    tokens, strip, tail, hidden = 320, 256, 64, 512
+    norm = torch.randn((tokens, hidden), dtype=torch.bfloat16)
+    vals = torch.randint(0, 255, (tokens, hidden), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scales = torch.randint(100, 140, (tokens, hidden // 32), dtype=torch.uint8)
+    srows = scales.view(1, tokens, hidden // 32)
+    smma = mhc_overlap.pack_mxfp8_scale_mma(scales, hidden)
+
+    class _FakeEp:
+        supports_async_combine = True
+        ep_valid_tokens = None
+
+        def __init__(self):
+            self._token = torch.zeros(1, dtype=torch.int32)
+
+        def start_dispatch(self, source, route_ids, route_weights, **kw):
+            return (source, route_ids, route_weights)
+
+        def finish_dispatch(self, pending, **kw):
+            source, route_ids, route_weights = pending
+            return source, None, route_ids, route_weights
+
+        def start_combine(self, ep_out, *, addend=None, **kw):
+            return addend
+
+        def finish_combine(self, pending, **kw):
+            return pending
+
+    for dual in (False, True):
+        seen = []
+        layer = object.__new__(decoder.PreparedLayer)
+        layer.ep_num_strips = 2
+        layer.ep_strip_tokens = strip
+        layer.ep_tail_live = torch.tensor([tail], dtype=torch.int32)
+        layer.ep_a2a = _FakeEp()
+        layer.ep_a2a_alt = _FakeEp() if dual else None
+        layer.router_projection = lambda x: torch.zeros((x.shape[0], 8), dtype=torch.float32)
+        layer.router = lambda logits, **kw: SimpleNamespace(
+            ids=torch.zeros((logits.shape[0], 2), dtype=torch.int32),
+            weights=torch.ones((logits.shape[0], 2), dtype=torch.float32),
+        )
+        layer.experts = lambda v, i, w, **kw: torch.zeros(
+            (v.shape[0], hidden), dtype=torch.bfloat16
+        )
+
+        def _record_shared(x, **kw):
+            seen.append((x.shape[0], kw.get("encoded_bases")))
+            return torch.zeros((x.shape[0], hidden), dtype=torch.bfloat16)
+
+        _record_shared.accepts_live_tokens = False
+        layer.shared = _record_shared
+        out = layer._run_dp_ep_ffn_tbo(norm, shared_encoded_bases=(vals, srows, smma))
+        assert out.shape == (tokens, hidden)
+        assert [rows for rows, _ in seen] == [strip, strip]
+        assert torch.equal(seen[0][1][0].view(torch.uint8), vals[:strip].view(torch.uint8))
+        tv, tsr, tsm = seen[1][1]
+        assert tv.shape == (strip, hidden)
+        assert torch.equal(tv[:tail].view(torch.uint8), vals[strip:].view(torch.uint8))
+        assert torch.all(tv[tail:].view(torch.uint8) == 0)
+        assert tsr.shape == (1, tail, hidden // 32)
+        assert torch.equal(tsr, srows[:, strip:])
+        assert tsr.untyped_storage().data_ptr() == srows.untyped_storage().data_ptr()
+        assert torch.equal(tsm[:, :1], smma[:, strip // 128:strip // 128 + 1])
+        assert torch.all(tsm[:, 1:] == 127)
 
 
 @pytest.mark.parametrize("shared_uses_prequant", [True, False])

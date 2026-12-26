@@ -22,8 +22,10 @@ from dataclasses import dataclass
 from functools import cache
 import json
 import math
+import os
 from pathlib import Path
 from statistics import median
+import stat
 import struct
 
 import numpy as np
@@ -594,13 +596,129 @@ def decode_csf32_numpy(parts: dict[str, np.ndarray], rows: int, cols: int) -> np
     return out.reshape(rows, cols)
 
 
+MAX_CHECKPOINT_INDEX_BYTES = 128 << 20
+
+
+def _checkpoint_index_identity(info) -> tuple[int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        getattr(info, "st_ctime_ns", None),
+    )
+
+
+def _checkpoint_index_unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        result[key] = value
+    return result
+
+
+def _checkpoint_index_reject_constant(value: str):
+    raise ValueError(f"non-finite JSON number {value}")
+
+
+def _checkpoint_index_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number {value}")
+    return number
+
+
+def _read_checkpoint_index_json(path: Path) -> object:
+    """Read ``model.safetensors.index.json`` from a bounded stable regular file."""
+    path = Path(path)
+    try:
+        entry_before = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot inspect checkpoint index: {exc}") from exc
+    if not stat.S_ISREG(entry_before.st_mode):
+        raise ValueError(f"{path}: checkpoint index must be a regular file")
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot open checkpoint index: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: checkpoint index must be a regular file")
+        if _checkpoint_index_identity(before) != _checkpoint_index_identity(entry_before):
+            raise ValueError(f"{path}: checkpoint index changed while opening")
+        if before.st_size > MAX_CHECKPOINT_INDEX_BYTES:
+            raise ValueError(f"{path}: checkpoint index exceeds 128 MiB")
+        chunks = []
+        total = 0
+        while total <= MAX_CHECKPOINT_INDEX_BYTES:
+            chunk = os.read(fd, min(1 << 20, MAX_CHECKPOINT_INDEX_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_CHECKPOINT_INDEX_BYTES:
+                raise ValueError(f"{path}: checkpoint index exceeds 128 MiB")
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if (
+        len(raw) != before.st_size
+        or _checkpoint_index_identity(after) != _checkpoint_index_identity(before)
+    ):
+        raise ValueError(f"{path}: checkpoint index changed while reading")
+    try:
+        target_after = os.stat(path)
+        entry_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: checkpoint index changed while reading") from exc
+    expected = _checkpoint_index_identity(before)
+    if (
+        not stat.S_ISREG(entry_after.st_mode)
+        or not stat.S_ISREG(target_after.st_mode)
+        or _checkpoint_index_identity(entry_after) != expected
+        or _checkpoint_index_identity(target_after) != expected
+    ):
+        raise ValueError(f"{path}: checkpoint index changed while reading")
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_checkpoint_index_unique_object,
+            parse_constant=_checkpoint_index_reject_constant,
+            parse_float=_checkpoint_index_finite_float,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise ValueError(f"{path}: invalid checkpoint index JSON: {exc}") from exc
+
+
 class IndexedShardReader:
     """LRU-cached safetensors shard reader for indexed checkpoint directories."""
 
     def __init__(self, snapshot: Path):
         self.snapshot = Path(snapshot)
-        index = json.loads((self.snapshot / "model.safetensors.index.json").read_text())
-        self.weight_map: dict[str, str] = index["weight_map"]
+        index_path = self.snapshot / "model.safetensors.index.json"
+        index = _read_checkpoint_index_json(index_path)
+        if not isinstance(index, dict):
+            raise ValueError(f"{index_path}: checkpoint index must be a JSON object")
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, dict) or not all(
+            isinstance(name, str) and isinstance(shard, str)
+            for name, shard in weight_map.items()
+        ):
+            raise ValueError(
+                f"{index_path}: checkpoint index weight_map must map strings to strings"
+            )
+        self.weight_map: dict[str, str] = weight_map
         self._handles: dict[str, object] = {}
 
     def _open(self, shard: str):
@@ -693,6 +811,85 @@ class Nvfp4CsfSharedScaleScratch:
             cold_w13_scale=persistent_empty((cold_rows, 2 * intermediate_size, hidden_size // 16), dtype=torch.float8_e4m3fn, device=device),
             cold_w2_scale=persistent_empty((cold_rows, hidden_size, intermediate_size // 16), dtype=torch.float8_e4m3fn, device=device),
         )
+
+
+_MAX_TACTIC_CACHE_BYTES = 128 << 20
+
+
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _path_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (info.st_mode, *_stat_identity(info))
+
+
+def _read_tactic_cache_snapshot(path: Path):
+    """Read a tactic cache JSON file through a bounded non-symlink regular snapshot."""
+    try:
+        lstat_before = os.lstat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"tactic cache cannot be read at {path}: {exc}") from exc
+    if not stat.S_ISREG(lstat_before.st_mode):
+        raise ValueError(f"tactic cache must be a regular file: {path}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"tactic cache must be a readable regular file: {path}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"tactic cache must be a regular file: {path}")
+        if _stat_identity(before) != _stat_identity(lstat_before):
+            raise ValueError(f"tactic cache changed while reading: {path}")
+        if before.st_size > _MAX_TACTIC_CACHE_BYTES:
+            raise ValueError(f"tactic cache exceeds {_MAX_TACTIC_CACHE_BYTES} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_TACTIC_CACHE_BYTES:
+            try:
+                chunk = os.read(fd, min(1 << 20, _MAX_TACTIC_CACHE_BYTES + 1 - total))
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_TACTIC_CACHE_BYTES:
+                raise ValueError(f"tactic cache exceeds {_MAX_TACTIC_CACHE_BYTES} bytes: {path}")
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or _stat_identity(before) != _stat_identity(after)
+            or total != before.st_size
+        ):
+            raise ValueError(f"tactic cache changed while reading: {path}")
+        snapshot_identity = _stat_identity(before)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        stat_after = os.stat(path)
+        lstat_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"tactic cache changed while reading: {path}: {exc}") from exc
+    if (
+        not stat.S_ISREG(stat_after.st_mode)
+        or _stat_identity(stat_after) != snapshot_identity
+        or not stat.S_ISREG(lstat_after.st_mode)
+        or _path_identity(lstat_after) != _path_identity(lstat_before)
+        or _stat_identity(lstat_after) != snapshot_identity
+    ):
+        raise ValueError(f"tactic cache changed while reading: {path}")
+    return json.loads(raw.decode("utf-8"))
 
 
 class PreparedTrtllmTierRunner:
@@ -924,7 +1121,7 @@ class PreparedTrtllmTierRunner:
             raise RuntimeError("no valid trtllm-gen FP4 MoE configs for tier shape")
         cache_path = Path(tactic_cache) if isinstance(tactic_cache, (str, Path)) else None
         if cache_path is not None:
-            cached = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+            cached = _read_tactic_cache_snapshot(cache_path)
         else:
             cached = tactic_cache if tactic_cache is not None else {}
         if not isinstance(cached, dict):

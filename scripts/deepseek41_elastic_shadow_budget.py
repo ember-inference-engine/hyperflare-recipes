@@ -27,7 +27,9 @@ import argparse
 import heapq
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import sys
 
 DEFAULT_WORLD_SIZE = 4
@@ -37,6 +39,7 @@ DEFAULT_TOTAL_EXPERTS = 384
 MAX_ELASTIC_SHADOW_EXPERTS = 16
 SHADOW_MAP_ELEMENTS = 4
 DEFAULT_KV_PAGE_BYTES = 113_920
+MAX_PROFILE_BYTES = 128 << 20
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -139,12 +142,118 @@ def layer_remote_benefit_curve(
     return curve
 
 
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _finite_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number {text}")
+    return number
+
+
+def _reject_constant(text: str):
+    raise ValueError(f"non-finite JSON number {text}")
+
+
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        getattr(info, "st_ctime_ns", None),
+    )
+
+
+def _path_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (info.st_mode, *_stat_identity(info))
+
+
+def _read_profile(path: Path) -> bytes:
+    lstat_before = os.lstat(path)
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"{path}: expected a regular file")
+    symlink_entry = stat.S_ISLNK(lstat_before.st_mode)
+    if symlink_entry:
+        target_before = os.stat(path)
+        if not stat.S_ISREG(target_before.st_mode):
+            raise ValueError(f"{path}: expected a regular file")
+    else:
+        target_before = lstat_before
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if not symlink_entry:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: expected a regular file")
+        if _stat_identity(before) != _stat_identity(target_before):
+            raise ValueError(f"{path}: input changed while reading")
+        if before.st_size > MAX_PROFILE_BYTES:
+            raise ValueError(f"{path}: exceeds {MAX_PROFILE_BYTES} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(before.st_size + 1)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_PROFILE_BYTES:
+        raise ValueError(f"{path}: exceeds {MAX_PROFILE_BYTES} bytes")
+    if _stat_identity(before) != _stat_identity(after):
+        raise ValueError(f"{path}: input changed while reading")
+    if len(raw) != before.st_size:
+        raise ValueError(f"{path}: input size changed while reading")
+    try:
+        stat_after = os.stat(path)
+        lstat_after = os.lstat(path)
+        if symlink_entry:
+            stat_final = os.stat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: input changed while reading: {exc}") from exc
+    if not stat.S_ISREG(stat_after.st_mode) or _stat_identity(stat_after) != _stat_identity(before):
+        raise ValueError(f"{path}: input changed while reading")
+    if symlink_entry:
+        if (
+            not stat.S_ISLNK(lstat_after.st_mode)
+            or _path_identity(lstat_after) != _path_identity(lstat_before)
+        ):
+            raise ValueError(f"{path}: input changed while reading")
+        if (
+            not stat.S_ISREG(stat_final.st_mode)
+            or _stat_identity(stat_final) != _stat_identity(before)
+        ):
+            raise ValueError(f"{path}: input changed while reading")
+    elif (
+        not stat.S_ISREG(lstat_after.st_mode)
+        or _stat_identity(lstat_after) != _stat_identity(before)
+    ):
+        raise ValueError(f"{path}: input changed while reading")
+    return raw
+
+
 def load_counts_profile(path: str | Path) -> list[list[float]]:
     """Load and validate per-layer count vectors from an existing shadow-profile schema."""
     profile_path = Path(path).expanduser()
     try:
-        payload = json.loads(profile_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = _read_profile(profile_path)
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_fields,
+            parse_float=_finite_number,
+            parse_constant=_reject_constant,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ValueError(f"cannot read counts profile {profile_path}: {exc}") from exc
 
     layer_source = payload
@@ -347,6 +456,21 @@ def allocate_layer_budgets(
     }
 
 
+def _write_output(path: Path, rendered: str) -> None:
+    """Write the profile through a non-blocking regular-file descriptor."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o666)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: output path must be a regular file")
+        stream = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        stream.write(rendered.encode("utf-8"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -503,7 +627,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.output is None:
         print(rendered)
     else:
-        args.output.write_text(rendered + "\n", encoding="utf-8")
+        try:
+            _write_output(args.output, rendered + "\n")
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     summary = {
         key: plan[key]
         for key in (

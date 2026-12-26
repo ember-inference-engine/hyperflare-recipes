@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-stdlib CPU contract & exhaustive bit-exact differential oracle tests for [CLAIM-B4-204]:
+"""Pure-stdlib CPU contract & exhaustive bit-exact differential oracle tests for speculative prologue and ring commit:
 - Vectorized int64 PreparedRingCommit (`components/ring_commit.py`)
 - PDL-enabled standalone rotary angles (`components/rotary.py`)
 - Single-launch fused AttentionIndices prologue (`components/attention_prologue.py` +

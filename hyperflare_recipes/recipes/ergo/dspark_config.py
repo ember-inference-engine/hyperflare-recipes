@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 from pathlib import Path
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+
+from .config import _read_checkpoint_config
 
 PAGE_TOKENS = 128
 DRAFT_DIRECTORY = "dspark"
@@ -27,7 +28,7 @@ class DSparkConfig:
 
     @classmethod
     def load(cls, snapshot: str | Path, target) -> DSparkConfig:
-        return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()), target)
+        return cls.from_dict(_read_checkpoint_config(snapshot), target)
 
     @classmethod
     def from_dict(cls, raw: dict, target) -> DSparkConfig:

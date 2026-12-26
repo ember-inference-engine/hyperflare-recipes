@@ -15,6 +15,7 @@ from __future__ import annotations
 
 HEAD_COLLAPSE_CHUNK_ROWS = 256
 HEAD_COLLAPSE_ATOMS = 4
+BF16_BYTES = 2
 FP32_BYTES = 4
 
 
@@ -63,3 +64,25 @@ def head_collapse_temp_bytes(
         chunk_rows = _positive_int(chunk_rows, label="chunk_rows")
     tile_rows = rows if chunk_rows is None else min(rows, chunk_rows)
     return tile_rows * atoms * hidden * FP32_BYTES
+
+
+def head_collapse_gather_temp_bytes(
+    rows: int,
+    hidden: int,
+    *,
+    atoms: int = HEAD_COLLAPSE_ATOMS,
+    chunk_rows: int | None = None,
+) -> int:
+    """Return the largest BF16 sample-gather temporary in bytes for this geometry.
+
+    When ``sample_indices`` is gathered per tile inside ``_normalized_head``, peak
+    BF16 gather storage stays bounded by ``min(rows, chunk_rows) * atoms * hidden * 2``
+    instead of materializing all ``rows`` ahead of chunked collapse.
+    """
+    rows = _nonnegative_int(rows, label="rows")
+    hidden = _positive_int(hidden, label="hidden")
+    atoms = _positive_int(atoms, label="atoms")
+    if chunk_rows is not None:
+        chunk_rows = _positive_int(chunk_rows, label="chunk_rows")
+    tile_rows = rows if chunk_rows is None else min(rows, chunk_rows)
+    return tile_rows * atoms * hidden * BF16_BYTES

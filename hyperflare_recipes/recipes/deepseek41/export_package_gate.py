@@ -32,12 +32,17 @@ from pathlib import Path
 import re
 import stat
 import struct
+import subprocess
+import sys
+import tempfile
 from typing import Any
 
 from .flare_manifest_wire import check_body_records, location_counts
 
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 MAX_METADATA_TENSOR_BYTES = 128 * 1024 * 1024
+MAX_UNMAPPED_ARGS_GATE_BYTES = 128 * 1024 * 1024
+UNMAPPED_ARGS_GATE_TIMEOUT_SECONDS = 300.0
 FLARE_PACKAGE_FORMAT = "flare-payload"
 SEAL_SCHEMA_VERSION = 1
 SEAL_FIELDS = (
@@ -341,6 +346,28 @@ def _metadata_digest(stream, offset, size, *, retain=False):
     return digest.hexdigest(), None
 
 
+def _package_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _open_regular_primary(package_path: Path):
+    """Open a primary package without blocking on a FIFO or special file."""
+    fd = os.open(package_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        initial = os.fstat(fd)
+        if not stat.S_ISREG(initial.st_mode):
+            raise ValueError(f"expected a regular primary package file: {package_path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    return stream, initial
+
+
 def audit_export_package(
     package: str | Path,
     *,
@@ -364,13 +391,21 @@ def audit_export_package(
     issues: list[str] = []
     locations = {}
     bodies = {}
-    with package_path.open("rb") as stream:
-        initial = os.fstat(stream.fileno())
+    stream, initial = _open_regular_primary(package_path)
+    with stream:
         seal, raw_manifest = _read_package(stream, initial.st_size, issues, retain_manifest, locations,
                                            check_external_bodies, bodies, package_path.parent if check_companions else None)
         final = os.fstat(stream.fileno())
-        if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
-            issues.append("package changed while reading metadata")
+    identity = _package_identity(initial)
+    if _package_identity(final) != identity:
+        issues.append("package changed while reading metadata")
+    try:
+        current = package_path.stat()
+    except OSError:
+        issues.append("package path changed while reading metadata")
+    else:
+        if _package_identity(current) != identity:
+            issues.append("package path changed while reading metadata")
     if seal is not None and expected_hash is not None and seal["flare_manifest_sha256"] != expected_hash:
         issues.append(f"flare.manifest sha256 {seal['flare_manifest_sha256']} does not match expected {expected_hash}")
     matched = None
@@ -381,6 +416,136 @@ def audit_export_package(
         matched = not mismatches
     return PackageAuditResult(str(package_path), tuple(issues), seal, matched,
                               raw_manifest if retain_manifest and not issues else None, locations, bodies or None)
+
+
+def _gate_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_unmapped_args_gate_snapshot(
+    gate: str | Path,
+) -> tuple[Path, bytes, tuple[int, int, int, int, int]]:
+    """Read one bounded regular unmapped-args gate script as a stable snapshot."""
+    raw_path = Path(gate).expanduser()
+    try:
+        fd = os.open(raw_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        raise ValueError(f"unmapped args gate is not a file: {gate}") from None
+    except OSError as exc:
+        raise ValueError(f"unmapped args gate is not readable: {gate}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"unmapped args gate is not a file: {gate}")
+        if before.st_size > MAX_UNMAPPED_ARGS_GATE_BYTES:
+            raise ValueError(f"unmapped args gate exceeds 128 MiB: {gate}")
+        chunks = []
+        remaining = before.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"unmapped args gate cannot be read: {gate}: {exc}") from exc
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    identity = _gate_identity(before)
+    if len(data) != before.st_size or _gate_identity(after) != identity:
+        raise ValueError(f"unmapped args gate changed while reading: {gate}")
+    try:
+        resolved = raw_path.resolve(strict=True)
+        current = os.stat(resolved)
+    except OSError as exc:
+        raise ValueError(f"unmapped args gate changed while reading: {gate}: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode) or _gate_identity(current) != identity:
+        raise ValueError(f"unmapped args gate changed while reading: {gate}")
+    return resolved, data, identity
+
+
+def audit_unmapped_args_package(
+    package: str | Path,
+    gate: str | Path,
+    *,
+    timeout: float = UNMAPPED_ARGS_GATE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Run an external CPU unmapped-reservation-argument gate on one package.
+
+    The gate is a Python script with the ``unmapped_args_gate.py`` command
+    line: one package path argument, a JSON summary on standard output, and
+    exit status 0 for clean, 1 for findings, and 2 for invalid input.  The
+    child runs with ``CUDA_VISIBLE_DEVICES=""`` and its gate bytes and stdout
+    are bound into the returned receipt.
+    """
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
+        raise ValueError("unmapped args gate timeout must be positive")
+    gate_path, gate_bytes, gate_identity = _read_unmapped_args_gate_snapshot(gate)
+    gate_sha256 = hashlib.sha256(gate_bytes).hexdigest()
+    package_path = Path(package).expanduser().resolve(strict=True)
+    environment = os.environ.copy()
+    environment["CUDA_VISIBLE_DEVICES"] = ""
+    with tempfile.TemporaryDirectory(prefix="unmapped-args-gate-") as tmpdir:
+        snapshot_path = Path(tmpdir) / gate_path.name
+        snapshot_path.write_bytes(gate_bytes)
+        try:
+            current_before_exec = os.stat(gate_path)
+        except OSError as exc:
+            raise ValueError(f"unmapped args gate changed before execution: {gate}: {exc}") from exc
+        if (not stat.S_ISREG(current_before_exec.st_mode)
+                or _gate_identity(current_before_exec) != gate_identity):
+            raise ValueError(f"unmapped args gate changed before execution: {gate}")
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(snapshot_path), str(package_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                env=environment,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"unmapped args gate timed out after {timeout:g} seconds") from exc
+    text = completed.stdout.decode("utf-8", errors="replace")
+    summary = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict):
+            summary = candidate
+            break
+    clean = completed.returncode == 0 and summary is not None and summary.get("ok") is True
+    findings = completed.returncode == 1 and summary is not None and summary.get("ok") is False
+    failure = None
+    if not clean:
+        if summary is None:
+            failure = "did not report a JSON summary"
+        elif findings:
+            failure = "reported findings"
+        elif completed.returncode not in (0, 1):
+            failure = f"exited with status {completed.returncode}"
+        else:
+            failure = f"reported an inconsistent summary with exit status {completed.returncode}"
+    stderr = completed.stderr
+    return {
+        "ok": clean,
+        "invalid": not clean and not findings,
+        "error": failure,
+        "exit_code": completed.returncode,
+        "gate": str(gate_path),
+        "gate_sha256": gate_sha256,
+        "package": str(package_path),
+        "summary": summary,
+        "stdout_sha256": hashlib.sha256(completed.stdout).hexdigest(),
+        "stderr_tail": stderr[-2048:].decode("utf-8", errors="replace"),
+        "timeout_seconds": timeout,
+    }
 
 
 def _read_header(stream, file_bytes, issues):
@@ -399,6 +564,10 @@ def _read_header(stream, file_bytes, issues):
     return _parse_header(raw, issues), raw
 
 
+def _companion_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _check_companion(root, parts, tensors):
     # Resolve each validated component relative to the open parent, without
     # following directory symlinks or blocking on a FIFO at the leaf.
@@ -409,15 +578,32 @@ def _check_companion(root, parts, tensors):
             parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             stack.callback(os.close, parent)
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        stack.callback(os.close, fd)
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("expected a regular file")
-        issues = []
-        with open(fd, "rb", buffering=0, closefd=False) as stream:
-            header, raw = _read_header(stream, before.st_size, issues)
-        after = os.fstat(fd)
-        if before.st_ctime_ns != after.st_ctime_ns:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("expected a regular file")
+            issues = []
+            with open(fd, "rb", buffering=0, closefd=False) as stream:
+                header, raw = _read_header(stream, before.st_size, issues)
+            after = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if _companion_identity(before) != _companion_identity(after):
+            raise ValueError("file changed while reading header")
+        try:
+            verify_fd = os.open(
+                parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent,
+            )
+        except OSError:
+            raise ValueError("file changed while reading header")
+        try:
+            current = os.fstat(verify_fd)
+        finally:
+            os.close(verify_fd)
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or _companion_identity(current) != _companion_identity(before)
+        ):
             raise ValueError("file changed while reading header")
     if header is not None:
         size = before.st_size - 8 - len(raw)

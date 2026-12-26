@@ -191,10 +191,25 @@ def test_deepseek41_draft_head_live_tokens_gating_allows_quantized_heads(monkeyp
     bf16_draft, bf16_kw = _build_draft(torch.zeros((32, 16), dtype=torch.bfloat16), rows=256)
     assert bf16_draft.head_live_tokens_gating is True
     assert bf16_kw.get("live_tokens_gating") is True
+    assert bf16_kw.get("benchmark_live_tokens") == 170
+
+    bf16_small_draft, bf16_small_kw = _build_draft(torch.zeros((32, 16), dtype=torch.bfloat16), rows=20)
+    assert bf16_small_draft.head_live_tokens_gating is True
+    assert bf16_small_kw.get("live_tokens_gating") is True
+    assert bf16_small_kw.get("benchmark_live_tokens") == 13
+
+    bf16_mid_draft, bf16_mid_kw = _build_draft(torch.zeros((32, 16), dtype=torch.bfloat16), rows=40)
+    assert bf16_mid_draft.head_live_tokens_gating is False
+    assert "live_tokens_gating" not in bf16_mid_kw
+
+    bf16_128_draft, bf16_128_kw = _build_draft(torch.zeros((32, 16), dtype=torch.bfloat16), rows=128)
+    assert bf16_128_draft.head_live_tokens_gating is False
+    assert "live_tokens_gating" not in bf16_128_kw
 
     quant_draft, quant_kw = _build_draft(_FakeQuantizedHead(), rows=256)
     assert quant_draft.head_live_tokens_gating is True
     assert quant_kw.get("live_tokens_gating") is True
+    assert quant_kw.get("benchmark_live_tokens") == 170
 
     fp8_weight = TensorFP8Weight.__new__(TensorFP8Weight)
     fp8_draft, fp8_kw = _build_draft(fp8_weight, rows=256)
@@ -204,6 +219,12 @@ def test_deepseek41_draft_head_live_tokens_gating_allows_quantized_heads(monkeyp
     mid_draft, mid_kw = _build_draft(_FakeQuantizedHead(), rows=128)
     assert mid_draft.head_live_tokens_gating is True
     assert mid_kw.get("live_tokens_gating") is True
+    assert mid_kw.get("benchmark_live_tokens") == 85
+
+    quant_40_draft, quant_40_kw = _build_draft(_FakeQuantizedHead(), rows=40)
+    assert quant_40_draft.head_live_tokens_gating is True
+    assert quant_40_kw.get("live_tokens_gating") is True
+    assert quant_40_kw.get("benchmark_live_tokens") == 26
 
     small_draft, small_kw = _build_draft(_FakeQuantizedHead(), rows=8)
     assert small_draft.head_live_tokens_gating is False

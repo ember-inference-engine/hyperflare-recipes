@@ -16,9 +16,20 @@ from ignition.components.state import gather_rows, scatter_rows
 from ignition.preparation import compilation as _compilation  # noqa: F401 (registers flare::snapshot)
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.token_state import PreparedTokenState
+from hyperflare_recipes.components.paged_batch_zero_roles import select_zero_initialized_tensors
 
 PAGE_TOKENS = 128
 ROTARY_OFFSET = "rotary_offset"
+
+# Paged-batch validation failure base code and high-byte reason bitmask:
+# ErrorCode = (detail << 8) | PAGED_BATCH_ERR_BASE.
+PAGED_BATCH_ERR_BASE = 32
+PAGED_BATCH_ERR_VALIDATION = 1
+PAGED_BATCH_ERR_PARTICIPATION = 2
+
+_PAGED_BATCH_ERR_BASE = tl.constexpr(PAGED_BATCH_ERR_BASE)
+_PAGED_BATCH_ERR_VALIDATION = tl.constexpr(PAGED_BATCH_ERR_VALIDATION)
+_PAGED_BATCH_ERR_PARTICIPATION = tl.constexpr(PAGED_BATCH_ERR_PARTICIPATION)
 
 
 class EngramMetadata(NamedTuple):
@@ -244,11 +255,18 @@ def _paged_batch_update_status_kernel(
     pres = tl.load(Present + col, mask=in_c, other=0) != 0
     bad_tot = tl.load(Totals + col, mask=in_c, other=0.0).to(tl.float32)
     part = tl.load(Totals + CAP + col, mask=in_c, other=0.0).to(tl.float32)
-    bad = in_c & pres & ((bad_tot > 0.0) | ((part > 0.0) & (part < WORLD_SIZE)))
+    bad_val = bad_tot > 0.0
+    bad_part = (part > 0.0) & (part < WORLD_SIZE)
+    bad = in_c & pres & (bad_val | bad_part)
+    detail = (
+        bad_val.to(tl.int32) * _PAGED_BATCH_ERR_VALIDATION
+        | bad_part.to(tl.int32) * _PAGED_BATCH_ERR_PARTICIPATION
+    )
+    code = (detail << 8) | _PAGED_BATCH_ERR_BASE
     st = tl.load(Status + col, mask=in_c, other=0)
     ec = tl.load(ErrorCode + col, mask=in_c, other=0)
     tl.store(Status + col, tl.where(bad, ERROR_CODE, st), mask=in_c)
-    tl.store(ErrorCode + col, tl.where(bad, 32, ec), mask=in_c)
+    tl.store(ErrorCode + col, tl.where(bad, code, ec), mask=in_c)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -985,6 +1003,10 @@ class BatchInputs:
             for name in self.__dataclass_fields__
             if getattr(self, name) is not None
         }
+
+    def zero_initialized_tensors(self):
+        """Return upload-only buffers whose exported initial state is all zeros."""
+        return select_zero_initialized_tensors(self)
 
 
 @dataclass(frozen=True)
@@ -1754,12 +1776,17 @@ class PreparedBatch:
                 launch_pdl=use_pdl,
             )
         else:
+            bad_val = totals[0, : r.capacity] > 0
             participants = totals[0, r.capacity : 2 * r.capacity]
-            bad = present & (
-                (totals[0, : r.capacity] > 0) | ((participants > 0) & (participants < self.shard.world_size))
+            bad_part = (participants > 0) & (participants < self.shard.world_size)
+            bad = present & (bad_val | bad_part)
+            detail = (
+                bad_val.to(r.error_code.dtype) * PAGED_BATCH_ERR_VALIDATION
+                | bad_part.to(r.error_code.dtype) * PAGED_BATCH_ERR_PARTICIPATION
             )
+            code = (detail << 8) | PAGED_BATCH_ERR_BASE
             r.status.copy_(torch.where(bad, ERROR, r.status))
-            r.error_code.copy_(torch.where(bad, 32, r.error_code))
+            r.error_code.copy_(torch.where(bad, code, r.error_code))
         if inputs is None:
             pending_tokens, positions, _, active = t.gather()
         else:

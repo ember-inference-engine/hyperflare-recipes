@@ -5,7 +5,107 @@
 
 from dataclasses import dataclass
 import json
+import math
+import os
 from pathlib import Path
+import stat
+
+MAX_DFLASH2_CONFIG_BYTES = 128 << 20
+
+
+def _config_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _config_path_identity(info):
+    return (info.st_mode, *_config_identity(info))
+
+
+def _read_config_snapshot(config_path: Path) -> bytes:
+    try:
+        lstat_before = os.lstat(config_path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"DFlash2 config {config_path} cannot be inspected: {exc}") from exc
+    if not stat.S_ISREG(lstat_before.st_mode):
+        raise ValueError(f"DFlash2 config {config_path} must be a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(config_path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"DFlash2 config {config_path} cannot be read: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"DFlash2 config {config_path} must be a regular file")
+        if _config_identity(before) != _config_identity(lstat_before):
+            raise ValueError(f"DFlash2 config {config_path} changed while reading")
+        if before.st_size > MAX_DFLASH2_CONFIG_BYTES:
+            raise ValueError(
+                f"DFlash2 config {config_path} is too large "
+                f"({before.st_size} bytes; limit {MAX_DFLASH2_CONFIG_BYTES})"
+            )
+        chunks = []
+        remaining = before.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"DFlash2 config {config_path} cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if (
+        len(raw) != before.st_size
+        or _config_identity(before) != _config_identity(after)
+    ):
+        raise ValueError(f"DFlash2 config {config_path} changed while reading")
+    try:
+        stat_after = os.stat(config_path)
+        lstat_after = os.lstat(config_path)
+    except OSError as exc:
+        raise ValueError(f"DFlash2 config {config_path} changed while reading: {exc}") from exc
+    if (
+        not stat.S_ISREG(stat_after.st_mode)
+        or _config_identity(stat_after) != _config_identity(before)
+        or not stat.S_ISREG(lstat_after.st_mode)
+        or _config_path_identity(lstat_after) != _config_path_identity(lstat_before)
+        or _config_identity(lstat_after) != _config_identity(before)
+    ):
+        raise ValueError(f"DFlash2 config {config_path} changed while reading")
+    return raw
+
+
+def _unique_config_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _finite_config_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {token!r}")
+    return value
+
+
+def _reject_config_constant(token):
+    raise ValueError(f"non-finite JSON constant {token!r}")
 
 
 def _matches(actual, expected) -> bool:
@@ -62,7 +162,32 @@ class DFlash2Config:
 
     @classmethod
     def load(cls, snapshot, **kwargs):
-        return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()), **kwargs)
+        config_path = Path(snapshot) / "config.json"
+        raw = _read_config_snapshot(config_path)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"DFlash2 config {config_path} is not valid UTF-8: {exc}") from exc
+        try:
+            payload = json.loads(
+                text,
+                object_pairs_hook=_unique_config_pairs,
+                parse_float=_finite_config_float,
+                parse_constant=_reject_config_constant,
+            )
+        except RecursionError as exc:
+            raise ValueError(
+                f"DFlash2 config {config_path} JSON nesting is too deep"
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"DFlash2 config {config_path} is not valid JSON: {exc.msg}"
+            ) from exc
+        except ValueError as exc:
+            raise ValueError(f"DFlash2 config {config_path}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError(f"DFlash2 config {config_path} must be a JSON object")
+        return cls.from_dict(payload, **kwargs)
 
     @classmethod
     def from_dict(cls, text, *, target_hidden, target_vocabulary, target_layers, expected,

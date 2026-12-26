@@ -9,6 +9,7 @@ import dataclasses
 import enum
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -430,6 +431,77 @@ class ElasticShadowCapacityCacheTests(unittest.TestCase):
                 self.assertTrue(all(v % 16 == 0 for v in manifest["ep_shadow_csf_w13_record_capacity"][1][:20]))
             finally:
                 recipe._EP_SHADOW_CSF_RUNTIME_CAPACITIES.clear()
+
+    def test_plan_profile_resolver_fails_closed_on_bad_or_nonregular_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recipe, _, _, _ = _load_recipe_module(
+                self.shadow_csf, self.config, self.accounting,
+            )
+            def plan_for(path):
+                return SimpleNamespace(
+                    parameters=SimpleNamespace(
+                        dp_ep=True,
+                        ep_shadow_experts=4,
+                        ep_shadow_profile=str(path),
+                    )
+                )
+            cases = (
+                ("malformed", b"{not-json", ValueError),
+                ("duplicate", b'{"shadow_experts":[1,0,0,0],"shadow_experts":[0,0,0,1]}', ValueError),
+                ("deep", ("[" * 10000 + "]" * 10000).encode("utf-8"), (ValueError, RecursionError)),
+            )
+            for name, raw, error in cases:
+                path = root / f"{name}.json"
+                path.write_bytes(raw)
+                with self.subTest(name=name), self.assertRaises(error):
+                    recipe._plan_ep_shadow_layer_budgets(plan_for(path))
+
+            missing = root / "missing.json"
+            with self.assertRaisesRegex(ValueError, "does not exist or is not a regular file"):
+                recipe._plan_ep_shadow_layer_budgets(plan_for(missing))
+
+            fifo = root / "profile.pipe"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "does not exist or is not a regular file"):
+                recipe._plan_ep_shadow_layer_budgets(plan_for(fifo))
+
+            directory = root / "profile-dir"
+            directory.mkdir()
+            with self.assertRaisesRegex(ValueError, "does not exist or is not a regular file"):
+                recipe._plan_ep_shadow_layer_budgets(plan_for(directory))
+
+            legacy = root / "legacy.json"
+            legacy.write_text(json.dumps({"counts": [[1]]}), encoding="utf-8")
+            self.assertIsNone(recipe._plan_ep_shadow_layer_budgets(plan_for(legacy)))
+
+            valid = root / "valid.json"
+            budgets = [2] * 30 + [0] * 10
+            valid.write_text(
+                json.dumps({"counts": [[1]], "shadow_experts": budgets}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                recipe._plan_ep_shadow_layer_budgets(plan_for(valid)), tuple(budgets)
+            )
+
+            callable_plan = SimpleNamespace(
+                parameters=SimpleNamespace(
+                    dp_ep=True,
+                    ep_shadow_experts=4,
+                    ep_shadow_profile=str(missing),
+                    _ep_shadow_layer_budgets=lambda: budgets,
+                )
+            )
+            self.assertEqual(
+                recipe._plan_ep_shadow_layer_budgets(callable_plan), tuple(budgets)
+            )
+            no_profile = SimpleNamespace(
+                parameters=SimpleNamespace(
+                    dp_ep=True, ep_shadow_experts=4, ep_shadow_profile=None
+                )
+            )
+            self.assertIsNone(recipe._plan_ep_shadow_layer_budgets(no_profile))
 
     def test_list_budget_keys_normalize_and_profile_only_params_resolve_budgets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

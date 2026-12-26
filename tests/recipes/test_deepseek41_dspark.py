@@ -32,6 +32,23 @@ def test_normalized_head_matches_full_collapse_bitwise(rows):
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("rows", [0, 1, 255, 256, 257, 513, 1024, 1536])
+def test_normalized_head_sample_indices_matches_eager_gather_bitwise(rows):
+    from hyperflare_recipes.recipes.deepseek41.decoder import _normalized_head, normalize
+
+    width = 5120 if rows == 257 else 64
+    gen = torch.Generator().manual_seed(61)
+    residual = torch.randn(97, 4, width, generator=gen, dtype=torch.bfloat16)
+    mix = torch.randn(97, 8, generator=gen)[:, ::2]
+    weight = torch.randn(width, generator=gen, dtype=torch.bfloat16)
+    samples = torch.randint(0, 97, (rows * 2,), generator=gen, dtype=torch.int64)[::2]
+    collapsed = (residual[samples].float() * mix[samples, :, None]).sum(1).bfloat16()
+    expected = torch.empty_like(collapsed)
+    normalize(collapsed, weight, expected, 1e-6)
+    actual = _normalized_head(residual, mix, weight, 1e-6, sample_indices=samples)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 def test_dspark_preparation_and_recipe_draft_defaults():
     base = PreparationConfig()
     config = replace(base, parameters=replace(base.parameters, max_concurrency=4))

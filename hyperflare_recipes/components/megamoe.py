@@ -79,6 +79,16 @@ class MegaMoeWorkspace:
             self.buffer = persistent_zeros((nbytes,), dtype=torch.int8, device=device)
             self.views = self.slice_inputs(self.buffer)
 
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return the native workspace backing range for export zero-fill.
+
+        Semaphores and ring storage share this ``persistent_zeros`` allocation;
+        slice views alias the same storage and are not listed separately.
+        """
+        from ignition.preparation.disposable import storage_ranges
+
+        return storage_ranges((self.buffer,))
+
 
 class _LocalRank:
     """Rank metadata for DeepGEMM's single-device launch wrapper."""

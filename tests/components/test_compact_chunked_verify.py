@@ -265,6 +265,42 @@ class CompactChunkedVerifyStdlibTests(unittest.TestCase):
         self.assertIn("operation.functional(session=self.owner.session, dynamic_inputs=True)", pd_src)
         self.assertIn("_speculation_live(", pd_src)
         self.assertIn("copy_acceptance_chunk(acceptance, acc_c, b0, compact_chunk_batch)", pd_src)
+        # Gated compact chunks skip tail-zero stores and dead metadata loads.
+        self.assertIn("ZERO_TAIL: tl.constexpr = True", cc_src)
+        self.assertIn("elif ZERO_TAIL:", cc_src)
+        self.assertIn("mask=in_s & (n_chunk > 0)", cc_src)
+        self.assertIn("mask=in_r & is_live", cc_src)
+        self.assertIn("zero_tail=not head_live_gating", pd_src)
+        self.assertIn("zero_tail: bool = True", cc_src)
+
+    def test_zero_tail_gather_contract_matches_gated_head_semantics(self) -> None:
+        # Pure-stdlib simulation of the CUDA gather kernel's row loop for both modes:
+        # gated heads only read rows < n_chunk, so zero_tail=False may keep sentinel
+        # tail values and an empty chunk performs zero updates; zero_tail=True clears
+        # the inactive tail for non-gated consumers.
+        chunk_rows, n_chunk = 8, 3
+        active = [10 + i for i in range(n_chunk)]
+
+        def gather(initial, *, zero_tail, live_tokens):
+            out = list(initial)
+            for row in range(chunk_rows):
+                if row < live_tokens:
+                    out[row] = active[row]
+                elif zero_tail:
+                    out[row] = 0
+            return out
+
+        sentinel = [99] * chunk_rows
+        gated = gather(sentinel, zero_tail=False, live_tokens=n_chunk)
+        self.assertEqual(gated[:n_chunk], active)
+        self.assertEqual(gated[n_chunk:], [99] * (chunk_rows - n_chunk))
+        ungated = gather(sentinel, zero_tail=True, live_tokens=n_chunk)
+        self.assertEqual(ungated[:n_chunk], active)
+        self.assertEqual(ungated[n_chunk:], [0] * (chunk_rows - n_chunk))
+
+        empty_sentinel = [77] * chunk_rows
+        self.assertEqual(gather(empty_sentinel, zero_tail=False, live_tokens=0), empty_sentinel)
+        self.assertEqual(gather(empty_sentinel, zero_tail=True, live_tokens=0), [0] * chunk_rows)
 
 
 def _has_cuda_test_env() -> bool:
@@ -602,6 +638,7 @@ class CompactChunkedVerifyCudaTests(unittest.TestCase):
                         token_capacity=tokens,
                         chunk_rows=cr,
                         buffers=chunk_bufs,
+                        zero_tail=False,
                     )
                     recorded_chunk_live[idx:idx + 1].copy_(chunk_bufs["live_tokens"])
                     c_head.projection(chunk_bufs["hidden"], output=chunk_logits, live_tokens=chunk_bufs["live_tokens"])
@@ -652,6 +689,9 @@ class CompactChunkedVerifyCudaTests(unittest.TestCase):
             c_acc.token_ids.fill_(-99)
             c_acc.valid.zero_()
             recorded_chunk_live.zero_()
+            # Poison the reusable hidden chunk tail with NaNs: zero_tail=False must
+            # leave it untouched and downstream compact verify must never read it.
+            chunk_bufs["hidden"].fill_(float("nan"))
             graph.replay()
             torch.cuda.synchronize()
 
@@ -672,6 +712,8 @@ class CompactChunkedVerifyCudaTests(unittest.TestCase):
             self.assertTrue(torch.equal(rng_c.target_offset, rng_m.target_offset))
             self.assertTrue(torch.equal(req_c.generated_tokens, req_m.generated_tokens))
             self.assertTrue(torch.equal(req_c.pending_token, req_m.pending_token))
+            self.assertFalse(bool(torch.isnan(c_acc.token_ids.float()).any().item()))
+            self.assertFalse(bool(torch.isnan(comp_c.logprobs).any().item()))
             # Verify exact 2-row cross-chunk duplicate failed closed while row 7 & permuted slot 18 stayed live.
             self.assertFalse(c_acc.valid[1].item())
             self.assertFalse(c_acc.valid[8].item())
@@ -728,6 +770,58 @@ class CompactChunkedVerifyCudaTests(unittest.TestCase):
             self.assertEqual(int(bufs["live_tokens"].item()), cr)
             self.assertEqual(int(bufs["query_start_loc"][-1].item()), cr)
             self.assertLessEqual(int(bufs["sample_indices"].max().item()), cr - 1)
+
+    def test_slice_compact_verify_chunk_zero_tail_nan_isolation_cuda(self) -> None:
+        from hyperflare_recipes.components.compact_chunked_verify import (
+            allocate_compact_chunk_buffers,
+            slice_compact_verify_chunk,
+        )
+
+        device = torch.device("cuda:0")
+        batch, width, tokens, hidden_dim = 8, 2, 16, 32
+        cb, cr, n_chunk = 4, 8, 3
+        hidden = torch.arange(tokens * hidden_dim, dtype=torch.float32, device=device).to(
+            torch.bfloat16
+        ).view(tokens, hidden_dim)
+        qsl = torch.tensor([0, 2, 3, 3, 3, 3, 3, 3, 3], dtype=torch.int32, device=device)
+        tok_req = torch.tensor([0, 0, 1, -1, -1, -1, -1, -1,
+                                -1, -1, -1, -1, -1, -1, -1, -1], dtype=torch.int64, device=device)
+        sample_indices = torch.tensor([0, 1, 2, 2, 2, 2, 2, 2,
+                                       2, 2, 2, 2, 2, 2, 2, 2], dtype=torch.int64, device=device)
+        full_slots = torch.arange(batch, dtype=torch.int32, device=device)
+        full_live_mask = torch.tensor([True, True, True, True, False, False, False, False], device=device)
+        live_rows = torch.tensor([3], dtype=torch.int32, device=device)
+        bufs = allocate_compact_chunk_buffers(
+            chunk_batch=cb, width=width, chunk_rows=cr,
+            hidden_dim=hidden_dim, hidden_dtype=hidden.dtype, device=device,
+        )
+
+        bufs["hidden"].fill_(float("nan"))
+        slice_compact_verify_chunk(
+            hidden=hidden, query_start_loc=qsl, token_requests=tok_req,
+            sample_indices=sample_indices, full_slots=full_slots,
+            full_live_mask=full_live_mask, full_live_rows=live_rows,
+            b0=0, batch=batch, chunk_batch=cb, width=width,
+            token_capacity=tokens, chunk_rows=cr, buffers=bufs,
+            zero_tail=False,
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(int(bufs["live_tokens"].item()), n_chunk)
+        self.assertTrue(torch.equal(bufs["hidden"][:n_chunk], hidden[:n_chunk]))
+        self.assertTrue(bool(torch.isnan(bufs["hidden"][n_chunk:]).all().item()))
+
+        bufs["hidden"].fill_(float("nan"))
+        slice_compact_verify_chunk(
+            hidden=hidden, query_start_loc=qsl, token_requests=tok_req,
+            sample_indices=sample_indices, full_slots=full_slots,
+            full_live_mask=full_live_mask, full_live_rows=live_rows,
+            b0=0, batch=batch, chunk_batch=cb, width=width,
+            token_capacity=tokens, chunk_rows=cr, buffers=bufs,
+            zero_tail=True,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(bufs["hidden"][:n_chunk], hidden[:n_chunk]))
+        self.assertTrue(bufs["hidden"][n_chunk:].eq(0).all().item())
 
 
 if __name__ == "__main__":

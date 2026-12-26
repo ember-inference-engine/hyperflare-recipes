@@ -8,12 +8,14 @@
 The offline fixture is a two-layer DeepSeek V4.1 stub manifest in a clean
 temporary directory with no sibling ``config.json`` in any directory Ember
 searches beside a package. The manifest is audited by the existing lossless
-export and elastic shadow manifest audits, and by the seam contract that maps
-active DP-EP options to required non-null preparation parameters.
+export, elastic shadow manifest, and pre-pack manifest-gate audits, and by the
+seam contract that maps active DP-EP options to required non-null preparation
+parameters.
 
 When a real exported package and an ``ember`` executable are supplied, the
-smoke runs ``ember inspect --json`` followed by ``ember serve --ep-shadow auto``
-against that package and reports command results. Without those external
+smoke runs ``ember inspect --json``, attests the served graph catalog and
+packed tool mask on CPU against the graph catalog contract, and then runs
+``ember serve --ep-shadow auto`` against that package. Without those external
 inputs the command runs only the deterministic offline seam checks and records
 the external stages as skipped.
 """
@@ -28,9 +30,11 @@ import importlib.util
 import json
 import math
 import os
+import re
 from pathlib import Path
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,14 +42,33 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SHADOW_LAYER_COUNT = 40
+MAX_COMMAND_OUTPUT_BYTES = 64 << 20
 DEFAULT_MODEL_ID = "deepseek-v4.1-flash"
 DEFAULT_NUM_LAYERS = 2
+DEEPSEEK41_VOCABULARY = 129280
 DEFAULT_TOTAL_EXPERTS = 384
 DEFAULT_TOPK = 6
 DEFAULT_MAX_LOCAL_TOKENS = 1024
+MAX_SEAM_JSON_BYTES = 128 << 20
+MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_TYPED_VALUE_DEPTH = 64
 CP_FIELDS = ("dp_ep_cp_group_sizes", "ep_cp_prefill_max_tokens", "dp_ep_cp_zigzag")
 SHARDED_FIELDS = ("dp_ep_cp_sharded_kv_decode", "dp_ep_cp_sharded_kv_group_size", "dp_ep_cp_sharded_kv_capacities")
 TOPOLOGY_FIELDS = (*CP_FIELDS, *SHARDED_FIELDS, "dp_ep_cp_prefill", "dp_ep_narrow_max_fleet_concurrency")
+RUNTIME_SCALAR_FIELDS = (
+    "ep_hetero_recv_tokens",
+    "ep_tbo_hetero_recv_tokens",
+    "ep_prefill_tbo_min_tokens",
+    "ep_coexec_prefill_max_tokens",
+    "ep_streaming_bar1",
+)
+RUNTIME_SCALAR_DEFAULTS = {
+    "ep_hetero_recv_tokens": 0,
+    "ep_tbo_hetero_recv_tokens": 0,
+    "ep_prefill_tbo_min_tokens": 0,
+    "ep_coexec_prefill_max_tokens": 0,
+    "ep_streaming_bar1": False,
+}
 SHADOW_METADATA_KEYS = (
     "ep_shadow_selection",
     "ep_shadow_profile_sha256",
@@ -85,7 +108,32 @@ def _load_shadow_audit():
     )
 
 
-def _typed_value(raw):
+def _load_graph_catalog():
+    path = REPO_ROOT / "hyperflare_recipes/recipes/deepseek41/graph_catalog.py"
+    return _load_module("_deepseek41_graph_catalog_seam_smoke", path)
+
+
+def _load_package_gate():
+    path = REPO_ROOT / "hyperflare_recipes/recipes/deepseek41/export_package_gate.py"
+    return _load_module(
+        "_deepseek41_export_package_gate_seam_smoke",
+        path,
+        package_dir=path.parent,
+    )
+
+
+def _load_manifest_gate():
+    path = REPO_ROOT / "hyperflare_recipes/recipes/deepseek41/manifest_gate.py"
+    return _load_module(
+        "_deepseek41_manifest_gate_seam_smoke",
+        path,
+        package_dir=path.parent,
+    )
+
+
+def _typed_value(raw, depth=0):
+    if depth > MAX_TYPED_VALUE_DEPTH:
+        raise ValueError(f"typed preparation value nesting exceeds {MAX_TYPED_VALUE_DEPTH}")
     if isinstance(raw, dict) and len(raw) == 1:
         kind, value = next(iter(raw.items()))
         if kind == "bool_value" and type(value) is bool:
@@ -94,8 +142,10 @@ def _typed_value(raw):
             return value
         if kind == "uint_value" and type(value) is int and value >= 0:
             return value
+        if kind == "int_value" and type(value) is int:
+            return value
         if kind == "list_value" and isinstance(value, dict) and value.keys() == {"values"} and isinstance(value["values"], list):
-            return [_typed_value(item) for item in value["values"]]
+            return [_typed_value(item, depth + 1) for item in value["values"]]
     raise ValueError("invalid typed preparation value")
 
 
@@ -109,8 +159,9 @@ def _parameters_by_name(manifest, policy_fields) -> tuple[dict[str, object], lis
     values: dict[str, object] = {}
     typed = "recipe" in manifest
     field = "key" if typed else "name"
-    relevant = policy_fields.union(SHADOW_METADATA_KEYS, TOPOLOGY_FIELDS, {
-        "dp_ep", "ep_expert_layout", "ep_max_local_tokens", "expert_scale_compression", "ep_shadow_experts",
+    relevant = policy_fields.union(SHADOW_METADATA_KEYS, TOPOLOGY_FIELDS, RUNTIME_SCALAR_FIELDS, {
+        "dp_ep", "packed_grammar_mask", "sa_extension_depth", "ep_expert_layout",
+        "ep_max_local_tokens", "expert_scale_compression", "ep_shadow_experts",
     })
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict) or not isinstance(entry.get(field), str) or "value" not in entry:
@@ -128,7 +179,9 @@ def _parameters_by_name(manifest, policy_fields) -> tuple[dict[str, object], lis
                 scope = scope.lower().removeprefix("preparation_parameter_scope_")
             if name.startswith("ep_shadow_") or name in ("ep_expert_layout", "expert_scale_compression"):
                 expected = ("target_weight", 3)
-            elif name in TOPOLOGY_FIELDS or name in ("dp_ep", "ep_max_local_tokens", "dp_ep_verify_tbo"):
+            elif name in TOPOLOGY_FIELDS or name in RUNTIME_SCALAR_FIELDS or name in (
+                "dp_ep", "ep_max_local_tokens", "dp_ep_verify_tbo"
+            ):
                 expected = ("deployment", 1)
             else:
                 expected = ("combine", 2)
@@ -138,6 +191,8 @@ def _parameters_by_name(manifest, policy_fields) -> tuple[dict[str, object], lis
                 values[name] = _typed_value(entry["value"])
             except ValueError as exc:
                 issues.append(f"{name}: {exc}")
+            except RecursionError:
+                issues.append(f"{name}: typed preparation value nesting is too deep")
         else:
             values[name] = entry["value"]
     if typed:
@@ -250,6 +305,17 @@ def audit_seam_manifest(
     for name in required:
         if name not in values or values[name] is None:
             issues.append(f"missing non-null manifest parameter {name}")
+    for name in RUNTIME_SCALAR_FIELDS:
+        if name not in values:
+            continue
+        value = values[name]
+        if name == "ep_streaming_bar1":
+            if type(value) is not bool:
+                issues.append(f"{name} must be a boolean, got {value!r}")
+        else:
+            low = 0 if name == "ep_hetero_recv_tokens" else 1
+            if type(value) is not int or not low <= value <= 32768:
+                issues.append(f"{name} must be an integer in [{low}, 32768], got {value!r}")
     if values.get("dp_ep") is not True:
         issues.append("manifest parameter dp_ep must be true")
     if values.get("ep_dispatch_codec") not in ("bf16", "mxfp8"):
@@ -271,6 +337,9 @@ def audit_seam_manifest(
         issues.append(f"ep_shadow_experts must be a non-negative integer, got {raw_shadow!r}")
     elif raw_shadow != shadow_experts:
         issues.append(f"ep_shadow_experts ({raw_shadow}) does not match requested {shadow_experts}")
+    extension = values.get("sa_extension_depth", 0)
+    if type(extension) is not int or extension < 0:
+        issues.append(f"sa_extension_depth must be a non-negative integer, got {extension!r}")
     if shadow_experts > 0:
         if values.get("ep_shadow_selection") is None:
             issues.append("missing non-null shadow parameter ep_shadow_selection")
@@ -304,6 +373,20 @@ def audit_seam_manifest(
         shadow_issues = [f"shadow audit rejected manifest: {error}"]
         issues.extend(shadow_issues)
 
+    gate_issues: list[str] = []
+    gate_report = None
+    if isinstance(manifest, dict):
+        try:
+            gate_report = _load_manifest_gate().audit_export_manifest(
+                manifest, num_layers=num_layers
+            )
+            gate_issues = [f"manifest gate: {item}" for item in gate_report.issues]
+        except (OSError, ValueError, RecursionError) as error:
+            gate_issues = [f"manifest gate rejected manifest: {error}"]
+    else:
+        gate_issues = ["manifest gate: expected a JSON object"]
+    issues.extend(gate_issues)
+
     return {
         "ok": not issues,
         "issues": issues,
@@ -314,6 +397,65 @@ def audit_seam_manifest(
             "issues": shadow_issues,
             "report": None if shadow_report is None else shadow_report.as_dict(),
         },
+        "manifest_gate": {
+            "ok": not gate_issues,
+            "issues": gate_issues,
+            "report": None if gate_report is None else gate_report.as_dict(),
+        },
+    }
+
+
+def _package_container_path(package: Path) -> Path | None:
+    if package.is_file():
+        return package
+    if package.is_dir():
+        primary = package / "model.safetensors"
+        if os.path.lexists(primary):
+            return primary
+        return None
+    return package if os.path.lexists(package) else None
+
+
+def _check_package_container(package: Path) -> dict:
+    """Audit a real package container on CPU before the live Ember stages."""
+    target = _package_container_path(package)
+    if target is None:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "no primary model.safetensors file at package path",
+            "issues": [],
+        }
+    try:
+        info = os.stat(target)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(target),
+            "issues": [f"package container: {exc}"],
+            "seal": None,
+        }
+    if not stat.S_ISREG(info.st_mode):
+        return {
+            "ok": False,
+            "path": str(target),
+            "issues": [f"package container: {target}: expected a regular file"],
+            "seal": None,
+        }
+    try:
+        result = _load_package_gate().audit_export_package(target, check_companions=True)
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "path": str(target),
+            "issues": [f"package container: {exc}"],
+            "seal": None,
+        }
+    return {
+        "ok": result.ok,
+        "path": str(target),
+        "issues": [f"package container: {issue}" for issue in result.issues],
+        "seal": result.seal,
     }
 
 
@@ -332,9 +474,18 @@ def _sibling_config_candidates(package: Path) -> list[Path]:
     return unique
 
 
+def _path_entry_present(path: Path) -> bool:
+    """Return whether a directory entry exists without following symlinks."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _check_no_sibling_config(package: Path) -> dict:
     candidates = _sibling_config_candidates(package)
-    present = [str(path) for path in candidates if path.exists()]
+    present = [str(path) for path in candidates if _path_entry_present(path)]
     return {
         "ok": not present,
         "candidates": [str(path) for path in candidates],
@@ -409,10 +560,15 @@ def _command(command, stages, name, deadline):
             raise TimeoutError(f"{name} exceeded the shared deadline") from exc
         if code:
             raise ValueError(f"{name} exited with status {code}")
+        size = os.fstat(out.fileno()).st_size
+        if size > MAX_COMMAND_OUTPUT_BYTES:
+            stage["output_bytes"] = size
+            raise ValueError(f"{name} output exceeds {MAX_COMMAND_OUTPUT_BYTES} bytes")
         out.seek(0)
         output = out.read().decode()
     if stage.get("forced_kill"):
         raise ValueError(f"{name} left workers running")
+    stage["output_bytes"] = size
     stage["ok"] = True
     return output
 
@@ -438,7 +594,64 @@ def _read_json(raw):
             raise ValueError("non-finite JSON number")
         return value
 
-    return json.loads(raw, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    except RecursionError as exc:
+        raise ValueError("JSON nested too deeply") from exc
+
+
+def _stat_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _read_json_text(path):
+    """Read one bounded regular JSON input and reject symlinks or path replacement."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{path}: failed to open JSON input: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"{path}: failed to stat JSON input: {exc}") from exc
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: JSON input is not a regular file")
+        if before.st_size > MAX_SEAM_JSON_BYTES:
+            raise ValueError(f"{path}: JSON exceeds 128 MiB")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+    except OSError as exc:
+        raise ValueError(f"{path}: failed to read JSON input: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) != before.st_size:
+        raise ValueError(f"{path}: JSON size changed while reading")
+    if _stat_identity(after) != _stat_identity(before):
+        raise ValueError(f"{path}: JSON changed while reading")
+    try:
+        current = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: failed to re-stat JSON input: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode) or _stat_identity(current) != _stat_identity(before):
+        raise ValueError(f"{path}: JSON path changed while reading")
+    return raw.decode("utf-8")
+
+
+def _read_json_file(path):
+    return _read_json(_read_json_text(path))
 
 
 def _publisher(raw):
@@ -462,24 +675,45 @@ def _publisher(raw):
 
 
 def _same_json(left, right):
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
-    if isinstance(left, list):
-        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
-    return left == right
+    pending = [(left, right)]
+    seen = set()
+    while pending:
+        a, b = pending.pop()
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            marker = (id(a), id(b))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            pending.extend((value, b[key]) for key, value in a.items())
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            marker = (id(a), id(b))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            pending.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
 
 
 def _inspect(doc, shadow_experts, expected, model_id=DEFAULT_MODEL_ID):
     doc = _object(doc, "inspect")
     content = doc.get("content_id")
-    if not isinstance(content, str) or not content or doc.get("content_verified") is not True or doc.get("content_recomputed_id") != content:
+    if (not isinstance(content, str) or re.fullmatch(r"[0-9a-f]{64}", content) is None
+            or doc.get("content_verified") is not True or doc.get("content_recomputed_id") != content):
         raise ValueError("inspect did not verify the declared content ID")
     model = _object(doc.get("execution"), "execution").get("model_id")
     if not isinstance(model, str) or not model.strip() or model != model_id:
         raise ValueError(f"execution.model_id does not match expected model {model_id!r}")
     row = _object(doc.get("parallelism"), "parallelism")
+    if row.get("ep_ping_pong", False) is not False:
+        raise ValueError("inspect disagrees with manifest: ep_ping_pong")
     world = row.get("dp_world_size")
     if (row.get("attention_parallel") != "dp" or row.get("expert_parallel") != "ep"
             or type(world) is not int or world not in (2, 4, 8) or row.get("ep_world_size") != world):
@@ -500,28 +734,51 @@ def _inspect(doc, shadow_experts, expected, model_id=DEFAULT_MODEL_ID):
         raise ValueError("incomplete cp_prefill topology")
     topology = {**cp, "dp_ep_cp_prefill": "cp_prefill" in row,
                 "dp_ep_narrow_max_fleet_concurrency": narrow.get("max_lanes", 0)}
+    default_topology = {
+        "dp_ep_cp_prefill": False,
+        "dp_ep_cp_sharded_kv_decode": False,
+        "dp_ep_narrow_max_fleet_concurrency": 0,
+    }
     for key in TOPOLOGY_FIELDS:
         source = row if key in SHARDED_FIELDS else topology
-        if key in expected and not _same_json(source.get(key, False if key == "dp_ep_cp_sharded_kv_decode" else None), expected[key]):
+        default = default_topology.get(key)
+        expected_value = expected[key] if key in expected else default
+        if not _same_json(source.get(key, default), expected_value):
             raise ValueError(f"inspect disagrees with manifest: {key}")
     if row.get("ep_shadow_experts", 0) != shadow_experts:
         raise ValueError("inspect shadow cap differs from request")
     shadow = _object(row.get("ep_shadow", {}), "ep_shadow")
     if shadow.get("ep_shadow_experts", 0) != shadow_experts:
         raise ValueError("inspect nested shadow cap differs from request")
-    if shadow_experts:
-        # Ember reports capacities, not scale mode. Missing capacities alone
-        # cannot distinguish a native package from an incomplete CSF export.
-        audit = _load_shadow_audit().audit_shadow_manifest(
-            shadow, num_layers=SHADOW_LAYER_COUNT,
-            require_csf_capacities=expected.get("expert_scale_compression", "csf") == "csf",
-        )
-        if not audit.ok:
-            raise ValueError("; ".join(audit.issues))
+    # Audit the shadow declaration even when the cap is zero: stale shadow or
+    # CSF fields beside a disabled cap must fail before the package is served.
+    shadow_payload = {"ep_shadow_experts": shadow_experts, "ep_shadow": shadow}
+    for key in (*SHADOW_METADATA_KEYS, "expert_scale_compression"):
+        if key in row:
+            shadow_payload[key] = row[key]
+    # Ember reports capacities, not scale mode. Missing capacities alone
+    # cannot distinguish a native package from an incomplete CSF export.
+    require_csf = (
+        expected.get("expert_scale_compression", "csf") == "csf"
+        if shadow_experts else None
+    )
+    audit = _load_shadow_audit().audit_shadow_manifest(
+        shadow_payload, num_layers=SHADOW_LAYER_COUNT,
+        require_csf_capacities=require_csf,
+    )
+    if not audit.ok:
+        raise ValueError("; ".join(audit.issues))
     for key in ("ep_dispatch_codec", "ep_combine_codec", "ep_expert_layout", "ep_max_local_tokens",
                 "ep_shadow_selection", "ep_shadow_profile_sha256", "ep_shadow_layer_experts",
                 "ep_shadow_csf_w13_record_capacity", "ep_shadow_csf_w2_record_capacity"):
-        if key in expected and expected[key] != (shadow if key.startswith("ep_shadow_") else row).get(key):
+        actual = (shadow if key.startswith("ep_shadow_") else row).get(key)
+        if key in expected:
+            if not _same_json(actual, expected[key]):
+                raise ValueError(f"inspect disagrees with manifest: {key}")
+        elif key.startswith("ep_shadow_") and (actual is not None or key in row):
+            raise ValueError(f"inspect disagrees with manifest: {key}")
+    for key, default in RUNTIME_SCALAR_DEFAULTS.items():
+        if not _same_json(row.get(key, default), expected.get(key, default)):
             raise ValueError(f"inspect disagrees with manifest: {key}")
     return model, row
 
@@ -542,7 +799,10 @@ def _get(port, path, deadline):
     try:
         connection.request("GET", path)
         response = connection.getresponse()
-        return _response(path, response.status, response.read())
+        body = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+        if len(body) > MAX_HTTP_RESPONSE_BYTES:
+            raise ValueError(f"{path}: response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes")
+        return _response(path, response.status, body)
     finally:
         connection.close()
 
@@ -591,7 +851,7 @@ def _serve(command, stage, model, row, deadline):
                 raise ValueError("Ember exited before readiness")
             try:
                 health = _get(port, "/health", deadline)
-            except ConnectionRefusedError:
+            except ConnectionError:
                 health = None
             if health is None or not _boot_complete(health):
                 time.sleep(min(0.1, _remaining(deadline)))
@@ -605,21 +865,117 @@ def _serve(command, stage, model, row, deadline):
     stage["ok"] = True
 
 
-def _run_ember(ember, package, profile, identity, gpus, stages, deadline, shadow_experts, expected, model_id):
+def _audit_inspected_catalog(doc, expected, sa_extension_depth=None):
+    """Attest the inspected served catalog and packed tool mask on CPU before boot."""
+    if not isinstance(doc, dict):
+        raise ValueError("inspect is missing the execution catalog")
+    execution = _object(doc.get("execution"), "execution")
+    if "packed_tool_mask" in execution:
+        row = execution["packed_tool_mask"]
+        if not isinstance(row, dict):
+            raise ValueError("inspected packed_tool_mask must be an object")
+        state = row.get("state")
+    else:
+        row = None
+        state = "absent"
+    if state == "absent":
+        if row is not None and (
+            row.get("layout_error") is not None or row.get("geometry_error") is not None
+        ):
+            raise ValueError("absent packed_tool_mask must not report layout or geometry errors")
+        declared = False
+    elif state == "declared":
+        declared = True
+    else:
+        detail = row.get("layout_error") or row.get("geometry_error") or state
+        raise ValueError(f"inspected packed tool mask state {state!r}: {detail}")
+    if expected.get("packed_grammar_mask") is True and not declared:
+        raise ValueError("manifest requests packed_grammar_mask but inspection reports no declared mask")
+    manifest_depth = expected.get("sa_extension_depth", 0)
+    if type(manifest_depth) is not int or manifest_depth < 0:
+        raise ValueError(f"invalid manifest sa_extension_depth: {manifest_depth!r}")
+    if sa_extension_depth is not None:
+        if type(sa_extension_depth) is not int or sa_extension_depth < 0:
+            raise ValueError(f"invalid sa_extension_depth: {sa_extension_depth!r}")
+        if "sa_extension_depth" in expected and manifest_depth != sa_extension_depth:
+            raise ValueError(
+                f"sa_extension_depth disagrees: manifest {manifest_depth}, option {sa_extension_depth}"
+            )
+        depth = sa_extension_depth
+    else:
+        depth = manifest_depth
+    report = _load_graph_catalog().audit_graphs(
+        doc, None, require_mask=declared,
+        vocabulary=DEEPSEEK41_VOCABULARY if declared else None,
+        sa_depth=depth,
+    )
+    if report["status"] != "pass":
+        raise ValueError("; ".join(report["issues"]))
+    return report
+
+
+def _path_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _package_identity(package: Path):
+    """Snapshot the resolved package path and, for a directory, its primary entry."""
+    try:
+        info = os.lstat(package)
+    except OSError as exc:
+        raise ValueError(f"package path is unavailable: {package}: {exc}") from exc
+    if stat.S_ISREG(info.st_mode):
+        return ((".", _path_identity(info)),)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"package path must be a regular file or directory: {package}")
+    entries = [(".", _path_identity(info))]
+    primary = package / "model.safetensors"
+    try:
+        child = os.lstat(primary)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValueError(f"package primary entry is unavailable: {primary}: {exc}") from exc
+    else:
+        if not stat.S_ISREG(child.st_mode):
+            raise ValueError(f"package primary entry must be a regular file: {primary}")
+        entries.append(("model.safetensors", _path_identity(child)))
+    return tuple(entries)
+
+
+def _check_package_identity(package: Path, expected, stage: str) -> None:
+    try:
+        current = _package_identity(package)
+    except ValueError as exc:
+        raise ValueError(f"package path changed {stage}: {exc}") from exc
+    if current != expected:
+        raise ValueError(f"package path changed {stage}: {package}")
+
+
+def _run_ember(ember, package, profile, identity, gpus, stages, deadline, shadow_experts, expected, model_id,
+               sa_extension_depth=None, package_identity=None):
     # Use the same public fields even if the original profile changes during export.
+    if package_identity is None:
+        package_identity = _package_identity(package)
+    _check_package_identity(package, package_identity, "before Ember inspect")
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json") as snapshot:
         json.dump(profile, snapshot)
         snapshot.flush()
         common = [str(package), "--publisher", snapshot.name]
         raw = _command([str(ember), "inspect", *common, "--json", "--require-content-id"], stages, "inspect", deadline)
+        _check_package_identity(package, package_identity, "after Ember inspect")
         stages["inspect"]["ok"] = False
         doc = _object(_read_json(raw), "inspect")
         _check_publisher(doc, identity)
         model, row = _inspect(doc, shadow_experts, expected, model_id)
-        stages["inspect"].update(ok=True, model_id=model, content_id=doc["content_id"], parallelism=row)
+        catalog = _audit_inspected_catalog(doc, expected, sa_extension_depth)
+        stages["inspect"].update(ok=True, model_id=model, content_id=doc["content_id"], parallelism=row,
+                                 catalog_attestation=catalog)
+        _check_package_identity(package, package_identity, "before Ember serve")
         stages["serve"] = {"ok": False}
         _serve([str(ember), "serve", *common, "--contract", "--gpus", gpus, "--ep-shadow", "auto",
                 "--drain-timeout", "1"], stages["serve"], model, row, deadline)
+        _check_package_identity(package, package_identity, "after Ember serve")
 
 
 def _check_publisher(doc, identity):
@@ -633,10 +989,15 @@ def run_seam_smoke(
     total_experts=DEFAULT_TOTAL_EXPERTS, topk=DEFAULT_TOPK, package=None, manifest=None,
     ember=None, ignition=None, checkpoint=None, publisher=None, gpus=None,
     config=None, extra_ignition_args=None, timeout=180.0, model_id=DEFAULT_MODEL_ID,
+    sa_extension_depth=None,
 ) -> dict:
     """Audit offline metadata or follow a real export through Ember readiness."""
     if not 0 < timeout <= 180:
         raise ValueError("timeout must be in (0, 180]")
+    if sa_extension_depth is not None and (
+        type(sa_extension_depth) is not int or sa_extension_depth < 0
+    ):
+        raise ValueError("sa_extension_depth must be a non-negative integer")
     if (ignition is None) != (checkpoint is None):
         raise ValueError("--ignition and --checkpoint must be supplied together")
     if ignition and package:
@@ -644,10 +1005,11 @@ def run_seam_smoke(
     if (config or extra_ignition_args) and not ignition:
         raise ValueError("export options require --ignition")
     offline = package is None and ignition is None
+    package_identity = None
     if package is not None:
         package = Path(package).resolve(strict=True)
     if manifest is not None:
-        payload = _read_json(Path(manifest).read_text(encoding="utf-8"))
+        payload = _read_json_file(Path(manifest))
     if offline and any((manifest, ember, publisher, gpus)):
         raise ValueError("external stages require --package or --ignition")
     if not offline and (type(shadow_experts) is not int or not 0 <= shadow_experts <= 64):
@@ -657,7 +1019,7 @@ def run_seam_smoke(
     if config:
         config = Path(config).resolve(strict=True)
     if publisher:
-        profile, identity = _publisher(Path(publisher).read_text(encoding="utf-8"))
+        profile, identity = _publisher(_read_json_text(Path(publisher)))
     started = time.monotonic()
     deadline = started + timeout
     temporary = workdir is None and not keep
@@ -693,7 +1055,15 @@ def run_seam_smoke(
                       "--output", str(package)], stages, "convert", deadline)
         if ignition:
             package = package.resolve(strict=True)
+            package_identity = _package_identity(package)
         report["package"] = str(package)
+        if not offline:
+            container = checks["package_container"] = _check_package_container(package)
+            issues.extend(container["issues"])
+            if not container["issues"] and package_identity is None:
+                package_identity = _package_identity(package)
+        if package_identity is not None:
+            _check_package_identity(package, package_identity, "before sibling audit")
         checks["sibling_config_absent"] = _check_no_sibling_config(package)
         issues.extend(checks["sibling_config_absent"]["issues"])
         if manifest:
@@ -708,7 +1078,12 @@ def run_seam_smoke(
             issues.append("missing-prerequisite: --ember executable not supplied")
         elif not offline and not issues:
             checks["publisher"] = identity
-            _run_ember(ember, package, profile, identity, gpus, stages, deadline, shadow_experts, expected, model_id)
+            if package_identity is not None:
+                _check_package_identity(package, package_identity, "before Ember stages")
+            _run_ember(ember, package, profile, identity, gpus, stages, deadline, shadow_experts, expected, model_id,
+                       sa_extension_depth=sa_extension_depth, package_identity=package_identity)
+            if package_identity is not None:
+                _check_package_identity(package, package_identity, "after Ember stages")
             _remaining(deadline)
             report["live_seam_ran"] = True
     except (OSError, ValueError, http.client.HTTPException) as exc:
@@ -742,6 +1117,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ignition", type=Path, help="Ignition executable for export and packed conversion.")
     parser.add_argument("--checkpoint", help="Registered model alias or checkpoint reference.")
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Expected execution and served model ID.")
+    parser.add_argument("--sa-extension-depth", type=int, default=None,
+                        help="Expected split SA extension depth; defaults to the manifest value or zero.")
     parser.add_argument("--config", type=Path, help="Ignition configuration for both export and conversion.")
     parser.add_argument("--publisher", type=Path, help="Publisher profile for signed Ember package admission.")
     parser.add_argument("--gpus", help="Comma-separated GPU IDs for DP-EP export and serving.")
@@ -767,6 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
             ignition=args.ignition, checkpoint=args.checkpoint, config=args.config,
             publisher=args.publisher, gpus=args.gpus, extra_ignition_args=args.extra_ignition_args,
             timeout=args.timeout, model_id=args.model_id,
+            sa_extension_depth=args.sa_extension_depth,
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"seam-smoke: {error}", file=sys.stderr)

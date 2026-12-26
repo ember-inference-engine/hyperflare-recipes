@@ -11,6 +11,9 @@ It is not yet connected to a serving recipe.
 
 from dataclasses import dataclass
 import json
+import math
+import os
+import stat
 from types import MappingProxyType
 
 import numpy as np
@@ -22,6 +25,89 @@ from ignition.preparation.checkpoint import CheckpointError, inspect_indexed_che
 
 FIXED = ".mxfp4_csf_fixed"
 EXCEPTIONS = ".mxfp4_csf_exceptions"
+MAX_REFERENCE_CONFIG_BYTES = 128 * 1024 * 1024
+_CONFIG_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def _config_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_reference_config(path):
+    """Read one bounded, non-blocking, stable regular-file snapshot of a reference config."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except (OSError, ValueError) as exc:
+        raise CheckpointError(f"cannot open reference config {path}: {exc}") from exc
+    try:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise CheckpointError(f"reference config is not a regular file: {path}")
+            if info.st_size > MAX_REFERENCE_CONFIG_BYTES:
+                raise CheckpointError(
+                    f"reference config exceeds {MAX_REFERENCE_CONFIG_BYTES} bytes: {path}"
+                )
+            chunks = []
+            total = 0
+            while True:
+                remaining = MAX_REFERENCE_CONFIG_BYTES + 1 - total
+                chunk = os.read(fd, min(_CONFIG_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > MAX_REFERENCE_CONFIG_BYTES:
+                    raise CheckpointError(
+                        f"reference config exceeds {MAX_REFERENCE_CONFIG_BYTES} bytes: {path}"
+                    )
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise CheckpointError(f"cannot read reference config {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if _config_identity(after) != _config_identity(info) or total != info.st_size:
+        raise CheckpointError(f"reference config changed while reading: {path}")
+    try:
+        current = os.lstat(path)
+    except (OSError, ValueError) as exc:
+        raise CheckpointError(f"reference config changed while reading: {path}") from exc
+    if (_config_identity(current) != _config_identity(info)
+            or not stat.S_ISREG(current.st_mode)):
+        raise CheckpointError(f"reference config changed while reading: {path}")
+
+    def unique(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"duplicate JSON field {key}")
+            fields[key] = value
+        return fields
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return value
+
+    try:
+        raw = json.loads(
+            b"".join(chunks).decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_float=finite,
+            parse_constant=finite,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise CheckpointError(f"invalid reference config JSON {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise CheckpointError(f"reference config must be a JSON object: {path}")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -120,7 +206,7 @@ class ReferenceCheckpoint:
         from .config import ModelConfig
         from deepinfer.hugging_face.config import model_config_from_dict
 
-        raw = json.loads((self.source.metadata_path / "config.json").read_text())
+        raw = _read_reference_config(self.source.metadata_path / "config.json")
         model = ModelConfig.from_dict(raw)
         if self.compressed_scales and model.quantization["quant_method"] != "mxfp4_csf":
             raise CheckpointError("compressed scale tensors require an MXFP4-CSF source declaration")

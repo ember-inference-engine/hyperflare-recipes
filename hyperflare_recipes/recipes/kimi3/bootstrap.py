@@ -60,11 +60,13 @@ from .config import DSparkConfig, ModelConfig, PAGE_TOKENS
 from .recipe import Kimi3Parameters
 from hyperflare_recipes.recipes.kimi31.dflash_config import DFlash2Config
 from .contract import prepare as prepare_contract
+from .state_zero import state_zero_initialized_tensors
 from .decoder import DecoderStorage, PreparedDecoder, Scratch
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .weights import ModelWeights
 from .vision import PATCH_CAPACITIES, FEATURES, HIDDEN, PreparedVision, VisionInputs, VisionScratch
 from .vision_state import PreparedVisionGeneration
+from .vision_zero import vision_zero_ranges
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
 
@@ -920,13 +922,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                          else (context.staging, context.index_staging)) +
                         tiered.close_resources(),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
+                           *(() if vision_inputs is None else vision_zero_ranges(
+                               vision_inputs, vision_state)),
                            *storage_ranges([
                                *(() if context is None or getattr(context, "staging", None) is None
                                  else (context.staging.tensor, context.index_staging.tensor)),
                                *(() if context is None or getattr(context, "published_candidates", None) is None
                                  else (context.published_candidates.pages.tensor,)),
-                               *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges(),
-                           *tiered.zero_ranges()),
+                               *(() if not patches else (vision_state.arena,))]),
+                           *storage_ranges(state_zero_initialized_tensors(
+                               requests, admission, commands, inputs, frame, sequence)),
+                           *completion.zero_ranges(), *tiered.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
                    compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective,

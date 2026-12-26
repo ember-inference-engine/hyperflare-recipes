@@ -73,12 +73,77 @@ def supports_mxfp4_request_ids() -> bool:
     return _bind_accepts_param(dsa.bind, "request_ids")
 
 
+_COMPACT_CANDIDATE_BLOCKS = 2048
+_EXPANDED_CANDIDATE_TOKENS = 16384
+_COMPACT_CANDIDATE_BLOCK_SIZE = 8
+
+
 def supports_mxfp4_query_start_loc() -> bool:
     """Return True when public ``b12x.attention.dsa_indexer`` accepts ``query_start_loc``."""
     return (
         _bind_accepts_param(dsa.bind, "query_start_loc")
         and _callable_accepts_kwarg(dsa.invocation_from_tensors, "query_start_loc")
     )
+
+
+def supports_compact_block_candidates() -> bool:
+    """Return True when installed b12x dsa_indexer supports compact 8-token candidate blocks."""
+    probe = getattr(dsa, "supports_compact_block_candidates", None)
+    if callable(probe):
+        return bool(probe())
+    return False
+
+
+def mxfp4_candidate_buffer_width() -> int:
+    """Return per-row int32 width for DeepSeek-V4.1 MXFP4 candidate scratch buffers."""
+    return (
+        _COMPACT_CANDIDATE_BLOCKS
+        if supports_compact_block_candidates()
+        else _EXPANDED_CANDIDATE_TOKENS
+    )
+
+
+def _resolve_candidate_block_size(
+    *,
+    candidates,
+    candidates_out,
+    candidate_block_size: int | None,
+) -> int:
+    has_candidates = candidates is not None or candidates_out is not None
+    if candidate_block_size is None:
+        if not has_candidates:
+            return 1
+        if candidates_out is not None:
+            resolved = (
+                _COMPACT_CANDIDATE_BLOCK_SIZE
+                if int(candidates_out.shape[1]) == _COMPACT_CANDIDATE_BLOCKS
+                else 1
+            )
+        else:
+            resolved = (
+                _COMPACT_CANDIDATE_BLOCK_SIZE
+                if (
+                    int(candidates.shape[1]) == _COMPACT_CANDIDATE_BLOCKS
+                    and supports_compact_block_candidates()
+                )
+                else 1
+            )
+    else:
+        resolved = int(candidate_block_size)
+        if resolved not in (1, _COMPACT_CANDIDATE_BLOCK_SIZE):
+            raise ValueError("candidate_block_size must be 1 or 8")
+        if resolved == _COMPACT_CANDIDATE_BLOCK_SIZE and not has_candidates:
+            raise ValueError(
+                "compact block candidates require candidates or candidates_out"
+            )
+    if (
+        resolved == _COMPACT_CANDIDATE_BLOCK_SIZE
+        and not supports_compact_block_candidates()
+    ):
+        raise ValueError(
+            "compact 8-token candidate blocks require a b12x build with compact block candidate support"
+        )
+    return resolved
 
 
 def _validate_multiquery_metadata(query_rows, query_device, pages, *, request_ids=None, query_start_loc=None):
@@ -195,11 +260,12 @@ class PreparedMXFP4Indexer:
     has_request_ids = False
     has_query_start_loc = False
     has_output_scores = False
+    candidate_block_size = 1
 
     def __init__(self, query, weights, cache, pages, lengths, active, output, *, page_size,
                  session, name, workspace, candidates=None, counts=None, candidates_out=None, counts_out=None,
                  request_ids=None, query_start_loc=None, token_pages=None, buffers=None, examples=None,
-                 mode="decode", output_scores=None):
+                 mode="decode", output_scores=None, candidate_block_size=None):
         if request_ids is not None and query_start_loc is not None:
             raise ValueError("request_ids and query_start_loc are mutually exclusive")
         self.has_request_ids = request_ids is not None
@@ -249,10 +315,38 @@ class PreparedMXFP4Indexer:
         else:
             self.packed = buffers.zeros(packed, torch.uint8)
             self.scales = buffers.full(scales, 127, torch.uint8)
-        caps = dsa.Caps(device=query.device, num_q_heads=query.shape[1], max_q_rows=query.shape[0],
-            max_page_table_width=pages.shape[1], topk=512, page_size=page_size, cache_format="mxfp4", mode=mode,
-            max_candidates=0 if candidates is None else candidates.shape[1],
-            candidate_topk_blocks=0 if candidates_out is None else candidates_out.shape[1] // 8)
+        resolved_block_size = _resolve_candidate_block_size(
+            candidates=candidates,
+            candidates_out=candidates_out,
+            candidate_block_size=candidate_block_size,
+        )
+        self.candidate_block_size = resolved_block_size
+        caps_kwargs = {}
+        if resolved_block_size != 1:
+            caps_kwargs["candidate_block_size"] = resolved_block_size
+        caps = dsa.Caps(
+            device=query.device,
+            num_q_heads=query.shape[1],
+            max_q_rows=query.shape[0],
+            max_page_table_width=pages.shape[1],
+            topk=512,
+            page_size=page_size,
+            cache_format="mxfp4",
+            mode=mode,
+            max_candidates=(
+                0 if candidates is None else int(candidates.shape[1]) * resolved_block_size
+            ),
+            candidate_topk_blocks=(
+                0
+                if candidates_out is None
+                else (
+                    int(candidates_out.shape[1])
+                    if resolved_block_size == _COMPACT_CANDIDATE_BLOCK_SIZE
+                    else int(candidates_out.shape[1]) // 8
+                )
+            ),
+            **caps_kwargs,
+        )
         self.arguments = dict(q_mxfp4=self.packed, q_scales=self.scales, query_weights=weights,
             index_k_cache=cache, page_table=pages, cache_lengths=lengths, active_width=active,
             output_indices=output, candidate_indices=candidates, candidate_lengths=counts,

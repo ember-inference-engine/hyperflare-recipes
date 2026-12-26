@@ -108,6 +108,39 @@ class LosslessPreflight(unittest.TestCase):
         self.assertTrue(audit({"ep_combine_codec": None, "dp_ep": True}))
         self.assertEqual(audit({"ep_combine_codec": None, "dp_ep": False}), [])
 
+    def test_typed_preparation_parameters_accept_wrappers_and_keep_conflicts(self):
+        typed = {
+            "recipe": "deepseek41",
+            "parameters": [
+                {"key": "ep_dispatch_codec", "scope": "combine",
+                 "value": {"string_value": "mxfp8"}},
+                {"key": "ep_combine_codec", "scope": "combine",
+                 "value": {"string_value": "bf16"}},
+                {"key": "draft_w4a4_mx", "scope": "target_weight",
+                 "value": {"bool_value": False}},
+            ],
+        }
+        self.assertEqual(audit(typed), [])
+        typed["parameters"][2]["value"] = {"bool_value": True}
+        self.assertEqual(audit(typed), ["$.parameters.draft_w4a4_mx: lossy opt-in"])
+        typed["parameters"][1]["value"] = {"string_value": "mxfp4"}
+        issues = audit(typed)
+        self.assertEqual(len(issues), 2)
+        self.assertTrue(any("ep_combine_codec='mxfp4'" in issue for issue in issues))
+        for entries in (
+            [{"key": "draft_w4a4_mx", "value": {"bool_value": False}}] * 2,
+            [{"name": "draft_w4a4_mx", "key": "prefill_w4a4_mx", "value": False}],
+            [{"key": "", "value": False}],
+            [{"key": "draft_w4a4_mx", "value": {"bool_value": 1}}],
+            [{"key": "draft_w4a4_mx"}],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                audit({"parameters": entries})
+        self.assertEqual(audit({"parameters": [
+            {"key": "unknown", "value": {"nested": "ignored"}},
+            {"key": "ep_combine_codec", "value": {"string_value": "bf16"}},
+        ]}), [])
+
     def test_gzip_exit_status(self):
         script = Path(__file__).resolve().parents[2] / "scripts/deepseek41_lossless_preflight.py"
         with TemporaryDirectory() as tmp:

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline served catalog checks adapted from contributor and Ember c57346ea.
+"""Offline served catalog checks matching Ember contract invariants.
 
 See tools/export-kit/classify.py, ember-core/src/{mtp,payload2/validate}.rs
 and ember-cli/src/inspect.rs (Apache-2.0). Tuning graphs are not served.
@@ -127,11 +127,32 @@ def _plane(row, name, dimensions):
     return shape
 
 
-def _check_mask(execution, vocabulary, extension):
+def _check_mask(execution, vocabulary, extension, *, required=True):
     """Recompute inspect.rs packed_tool_mask_row from the unprefixed split graphs."""
-    row = execution.get("packed_tool_mask")
-    if not isinstance(row, dict) or row.get("state") != "declared":
-        raise ValueError("expected declared execution.packed_tool_mask")
+    if "packed_tool_mask" not in execution:
+        if required:
+            raise ValueError("expected declared execution.packed_tool_mask")
+        return False
+    row = execution["packed_tool_mask"]
+    if not isinstance(row, dict):
+        raise ValueError("execution.packed_tool_mask must be an object")
+    state = row.get("state")
+    if state == "absent":
+        if required:
+            raise ValueError("expected declared execution.packed_tool_mask")
+        if row.get("layout_error") is not None or row.get("geometry_error") is not None:
+            raise ValueError("absent packed_tool_mask must not report layout or geometry errors")
+        return False
+    if state != "declared":
+        detail = ""
+        if state == "incomplete":
+            detail = (
+                f": layout_error={row.get('layout_error')!r}, "
+                f"geometry_error={row.get('geometry_error')!r}"
+            )
+        raise ValueError(
+            f"execution.packed_tool_mask must be declared or absent, got {state!r}{detail}"
+        )
     if row.get("layout_error", "") is not None or row.get("geometry_error", "") is not None:
         raise ValueError("packed_tool_mask requires null layout_error and geometry_error")
     batch, depth = _plane(row, "drafts", 2)
@@ -167,6 +188,7 @@ def _check_mask(execution, vocabulary, extension):
             or type(geometry.get("max_batch")) is not int or geometry["max_batch"] != maximum
             or maximum > batch or geometry.get("geometries") != labels):
         raise ValueError("inconsistent packed_tool_mask split geometry")
+    return True
 
 
 _RESERVED_TRANSPORT = frozenset({
@@ -263,6 +285,11 @@ def audit_graphs(payload, inspection, *, require_mask=False, check_tuning=False,
     views = payload["rank_views"] if ranked else [payload.get("execution", payload)]
     if not isinstance(views, list) or not views:
         raise ValueError("missing graph views")
+    rank_count = None
+    if ranked and "ranks" in payload:
+        rank_count = payload["ranks"]
+        if type(rank_count) is not int or rank_count <= 0:
+            raise ValueError("expected a positive integer ranks count")
     ranks = set()
     first = None
     identical = True
@@ -274,6 +301,8 @@ def audit_graphs(payload, inspection, *, require_mask=False, check_tuning=False,
         if ranked:
             if type(rank) is not int or rank < 0 or rank in ranks:
                 raise ValueError("missing, invalid or repeated graph rank")
+            if rank_count is not None and rank >= rank_count:
+                raise ValueError(f"graph rank {rank} is not below declared ranks {rank_count}")
             ranks.add(rank)
         rows = view["graphs"]
         counts.append(len(rows))
@@ -303,13 +332,21 @@ def audit_graphs(payload, inspection, *, require_mask=False, check_tuning=False,
             tuning = _check_tuning(payload, first)
         except ValueError as exc:
             issues.append(str(exc))
-    if require_mask and not issues:
+    mask_checked = False
+    execution = payload.get("execution")
+    mask_present = isinstance(execution, dict) and "packed_tool_mask" in execution
+    if (require_mask or mask_present) and not issues:
         if "execution" not in payload:
-            raise ValueError("packed tool mask requires an inspect execution catalog")
-        try:
-            _check_mask(payload["execution"], vocabulary, sa_depth)
-        except ValueError as exc:
-            issues.append(str(exc))
+            if require_mask:
+                raise ValueError("packed tool mask requires an inspect execution catalog")
+        else:
+            try:
+                mask_checked = _check_mask(
+                    payload["execution"], vocabulary, sa_depth, required=require_mask
+                )
+            except ValueError as exc:
+                issues.append(str(exc))
     return {"status": "fail" if issues else "pass", "issues": issues,
             "graphs_per_view": counts, "identical_name_sets": identical,
-            "packed_tool_mask_required": require_mask, "tuning": tuning}
+            "packed_tool_mask_required": require_mask,
+            "packed_tool_mask_checked": mask_checked, "tuning": tuning}

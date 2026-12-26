@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,7 +26,10 @@ from .config import (
     DP_EP_VERIFY_TBO_MIN_TOKENS,
     MAX_ELASTIC_EP_SHADOW_EXPERTS,
     MAX_EP_SHADOW_EXPERTS,
+    MAX_EP_SHADOW_PROFILE_BYTES,
     TEXT_GEOMETRY,
+    ep_shadow_profile_is_budget_only_profile,
+    parse_ep_shadow_layer_budgets_bytes,
     read_ep_shadow_layer_budgets,
 )
 from .shadow_accounting import (
@@ -47,11 +52,122 @@ MAX_U32_ALIGNED_CSF_CAPACITY = (1 << 32) - 16
 # Ember's CpPrefillContract::validate and CpShardedKvDecodeContract::validate
 # (ember-core/src/parallelism.rs).
 SUPPORTED_CP_WORLD_SIZES = (2, 4)
-MAX_EP_CP_PREFILL_TOKENS = 32768
-MAX_CP_SHARDED_KV_DECODE_BATCH = 4
+MAX_EP_CP_PREFILL_TOKENS = 16384
+MAX_CP_SHARDED_KV_DECODE_BATCH = 64
 PREFILL_TBO_MIN_TOKENS = 1024
 
 _DP_EP_MANIFEST_KEY_PREFIXES = ("dp_ep", "ep_", "prefill_ep_")
+
+# Ember's preparation manifest parameter scopes. The numeric mapping follows
+# ``helios/proto/runtime_core.proto`` (``DEPLOYMENT=1``, ``COMBINE=2``,
+# ``TARGET_WEIGHT=3``, ``DRAFT_WEIGHT=4``) while ignition's Python enum and
+# serialized manifests use the short lowercase names.
+_PARAMETER_SCOPE_BY_INT = {
+    1: "deployment",
+    2: "combine",
+    3: "target_weight",
+    4: "draft_weight",
+}
+_MANIFEST_PARAMETER_SCOPES = frozenset(_PARAMETER_SCOPE_BY_INT.values())
+
+# Scope is part of the manifest/replay and weight-reuse contract: Ember's
+# export-kit keys target/draft weight slices by ``(scope, key)``. Parameters
+# declared in ``DeepSeek41Parameters`` and emitted by
+# ``_active_dp_ep_parameters`` (or the base component parameter groups) have
+# exactly these scopes.
+_EXPECTED_MANIFEST_PARAMETER_SCOPES = {
+    "expert_scale_compression": "target_weight",
+    "online_mxfp8": "target_weight",
+    "online_mxfp8_scope": "target_weight",
+    "native_dense_activations": "deployment",
+    "stream_overlap": "deployment",
+    "tiered_moe_offload": "deployment",
+    "offload_predictor": "deployment",
+    "offload_predictor_weights": "deployment",
+    "mla_compute_mode": "combine",
+    "speculation.vocabulary_parallel_sampling": "combine",
+    "speculation.has_draft": "draft_weight",
+    "speculation.draft_head_quantization": "draft_weight",
+    "speculation.draft_body_quantization": "draft_weight",
+    "speculation.markov_head_quantization": "draft_weight",
+    "prefill_dma_codec": "combine",
+    "speculative_schedule": "combine",
+    "split_speculative_drafts": "combine",
+    "sa_extension_depth": "combine",
+    "packed_grammar_mask": "combine",
+    "proposal_probabilities_dtype": "combine",
+    "row_shard_prefill": "deployment",
+    "row_shard_attention": "deployment",
+    "steering_sidecar": "combine",
+    "packed_prefill": "combine",
+    "wide_packed_prefill": "combine",
+    "full_4k_packed_prefill": "combine",
+    "prefill_w4a4_mx": "combine",
+    "prefill_w4a4_mx_p1_only": "combine",
+    "draft_w4a4_mx": "combine",
+    "interleaved_kv_pages": "combine",
+    "dp_ep": "deployment",
+    "ep_dispatch_codec": "combine",
+    "ep_combine_codec": "combine",
+    "ep_expert_layout": "target_weight",
+    "ep_max_local_tokens": "deployment",
+    "dp_ep_verify_w4a4_mx": "combine",
+    "dp_ep_verify_w4a4_mx_min_tokens": "combine",
+    "dp_ep_verify_w4a4_mx_p1_only": "combine",
+    "ep_hetero_recv_tokens": "deployment",
+    "dp_ep_narrow_max_fleet_concurrency": "deployment",
+    "dp_ep_narrow_dma_mxfp8": "combine",
+    "dp_ep_prefill_tbo": "deployment",
+    "dp_ep_verify_tbo": "deployment",
+    "dp_ep_verify_tbo_min_tokens": "deployment",
+    "dp_ep_tbo_reserve_sms": "deployment",
+    "dp_ep_coexec_prefill": "deployment",
+    "ep_coexec_prefill_max_tokens": "deployment",
+    "dp_ep_cp_prefill": "deployment",
+    "dp_ep_cp_zigzag": "deployment",
+    "dp_ep_cp_group_sizes": "deployment",
+    "ep_cp_prefill_max_tokens": "deployment",
+    "dp_ep_cp_terminal_prefill": "deployment",
+    "ep_cp_terminal_prefill_max_tokens": "deployment",
+    "dp_ep_cp_sharded_kv_decode": "deployment",
+    "dp_ep_cp_sharded_kv_group_size": "deployment",
+    "dp_ep_cp_sharded_kv_capacities": "deployment",
+    "ep_tbo_hetero_recv_tokens": "deployment",
+    "ep_prefill_tbo_min_tokens": "deployment",
+    "prefill_ep_dispatch_codec": "combine",
+    "prefill_ep_combine_codec": "combine",
+    "ep_shadow_experts": "target_weight",
+    "ep_shadow_selection": "target_weight",
+    "ep_shadow_profile_sha256": "target_weight",
+    "ep_shadow_layer_experts_preset": "target_weight",
+    "ep_shadow_layer_experts": "target_weight",
+    "ep_shadow_csf_w13_record_capacity": "target_weight",
+    "ep_shadow_csf_w2_record_capacity": "target_weight",
+    "ep_shadow_csf_quantization": "target_weight",
+    "ep_streaming_bar1": "deployment",
+}
+
+
+def _normalize_manifest_scope(scope: object) -> str | None:
+    raw = getattr(scope, "value", scope)
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return _PARAMETER_SCOPE_BY_INT.get(raw)
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip().lower()
+    for prefix in (
+        "preparation_parameter_scope_",
+        "preparation_parameterscope.",
+        "parameterscope.",
+        "parameter_scope_",
+        "scope.",
+    ):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix):]
+            break
+    return normalized if normalized in _MANIFEST_PARAMETER_SCOPES else None
 
 
 def _is_strict_int(value: object) -> bool:
@@ -139,6 +255,99 @@ def _validate_strict_layer_budgets(
     return tuple(budgets)
 
 
+def _shadow_profile_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _shadow_profile_path_identity(info):
+    return (info.st_mode, *_shadow_profile_identity(info))
+
+
+def _require_regular_ep_shadow_profile_path(profile_path: Path) -> bytes:
+    """Read and return a bounded, stable regular-file ``--ep-shadow-profile`` snapshot."""
+    try:
+        lstat_before = os.lstat(profile_path)
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}"
+        ) from exc
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(
+            f"--ep-shadow-profile file at {profile_path} must be a regular file"
+        )
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(profile_path, flags)
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}"
+        ) from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(
+                f"--ep-shadow-profile file at {profile_path} must be a regular file"
+            )
+        if before.st_size > MAX_EP_SHADOW_PROFILE_BYTES:
+            raise ValueError(
+                f"--ep-shadow-profile file at {profile_path} exceeds 128 MiB"
+            )
+        chunks = []
+        remaining = before.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}"
+        ) from exc
+    finally:
+        os.close(fd)
+    if (
+        len(raw_bytes) != before.st_size
+        or _shadow_profile_identity(before) != _shadow_profile_identity(after)
+    ):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    try:
+        stat_after = os.stat(profile_path)
+        lstat_after = os.lstat(profile_path)
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file at {profile_path} changed while reading: {exc}"
+        ) from exc
+    if (
+        not stat.S_ISREG(stat_after.st_mode)
+        or _shadow_profile_identity(stat_after) != _shadow_profile_identity(before)
+    ):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    if _shadow_profile_path_identity(lstat_after) != _shadow_profile_path_identity(lstat_before):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    if stat.S_ISREG(lstat_before.st_mode) and _shadow_profile_identity(lstat_before) != _shadow_profile_identity(before):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    if stat.S_ISLNK(lstat_before.st_mode):
+        try:
+            stat_final = os.stat(profile_path)
+        except OSError as exc:
+            raise ValueError(
+                f"--ep-shadow-profile file at {profile_path} changed while reading: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISREG(stat_final.st_mode)
+            or _shadow_profile_identity(stat_final) != _shadow_profile_identity(before)
+        ):
+            raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    return raw_bytes
+
+
 def _resolve_config_shadow_budgets(config: Any, *, shadow_experts: int, num_layers: int) -> tuple[int, ...] | None:
     resolver = getattr(config, "ep_shadow_layer_budgets", None)
     raw = resolver() if callable(resolver) else resolver
@@ -147,16 +356,17 @@ def _resolve_config_shadow_budgets(config: Any, *, shadow_experts: int, num_laye
     profile = getattr(config, "ep_shadow_profile", None)
     if isinstance(profile, str) and profile.strip():
         profile_path = Path(profile).expanduser()
-        if profile_path.is_file():
-            raw = read_ep_shadow_layer_budgets(
-                profile_path,
-                num_layers=num_layers,
-                max_shadow_experts=shadow_experts,
+        raw_bytes = _require_regular_ep_shadow_profile_path(profile_path)
+        raw = parse_ep_shadow_layer_budgets_bytes(
+            raw_bytes,
+            num_layers=num_layers,
+            max_shadow_experts=shadow_experts,
+            path=profile_path,
+        )
+        if raw is not None:
+            return _validate_strict_layer_budgets(
+                raw, shadow_experts=shadow_experts, num_layers=num_layers
             )
-            if raw is not None:
-                return _validate_strict_layer_budgets(
-                    raw, shadow_experts=shadow_experts, num_layers=num_layers
-                )
     preset = getattr(config, "ep_shadow_layer_experts", None)
     if isinstance(preset, str) and preset.strip():
         raw = preset_layer_budgets(
@@ -177,32 +387,10 @@ def _resolve_plan_shadow_budgets(plan: Any, *, shadow_experts: int, num_layers: 
         raw = resolver()
         if raw is not None:
             return _validate_strict_layer_budgets(raw, shadow_experts=shadow_experts, num_layers=num_layers)
-        return None
-    direct = _resolve_config_shadow_budgets(params, shadow_experts=shadow_experts, num_layers=num_layers)
-    if direct is not None:
-        return direct
-    profile = getattr(params, "ep_shadow_profile", None)
-    if isinstance(profile, str) and profile.strip():
-        profile_path = Path(profile).expanduser()
-        if profile_path.is_file():
-            raw = read_ep_shadow_layer_budgets(
-                profile_path,
-                num_layers=num_layers,
-                max_shadow_experts=shadow_experts,
-            )
-            if raw is not None:
-                return _validate_strict_layer_budgets(
-                    raw, shadow_experts=shadow_experts, num_layers=num_layers
-                )
-    preset = getattr(params, "ep_shadow_layer_experts", None)
-    if isinstance(preset, str) and preset.strip():
-        raw = preset_layer_budgets(
-            preset,
-            num_layers=num_layers,
-            max_per_layer=min(shadow_experts, MAX_ELASTIC_EP_SHADOW_EXPERTS),
-        )
-        return _validate_strict_layer_budgets(raw, shadow_experts=shadow_experts, num_layers=num_layers)
-    return None
+        # A plan resolver that returns None may be hiding a configured but
+        # missing/non-regular profile; fall through to the shared config
+        # resolver so configured profile paths still fail closed.
+    return _resolve_config_shadow_budgets(params, shadow_experts=shadow_experts, num_layers=num_layers)
 
 
 def validate_rank_export_contract(
@@ -547,7 +735,11 @@ def _inspect_checkpoint_csf_source(
     layer_shadow_experts: Sequence[int] | None,
     text: Mapping[str, Any] = TEXT_GEOMETRY,
 ) -> tuple[tuple[int, ...], tuple[int, ...], str] | None:
-    """Inspect a checkpoint directory path, tensor header map, or checkpoint object for CSF capacities."""
+    """Inspect a checkpoint directory path, tensor header map, or checkpoint object for CSF capacities.
+
+    A present non-directory local ``repository`` path fails closed with ``ValueError``; a
+    genuinely absent repository path still returns ``None`` for native-scale checkpoints.
+    """
     if source is None:
         return None
     if isinstance(source, (str, Path)):
@@ -604,13 +796,22 @@ def _inspect_checkpoint_csf_source(
     repo = getattr(source, "repository", None)
     if isinstance(repo, str) and repo:
         repo_path = Path(repo).expanduser()
-        if repo_path.is_dir():
-            return _inspect_checkpoint_csf_source(
-                repo_path,
-                num_shadow_experts=num_shadow_experts,
-                layer_shadow_experts=layer_shadow_experts,
-                text=text,
-            )
+        try:
+            os.lstat(repo_path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            raise ValueError(
+                f"checkpoint repository path cannot be inspected at {repo_path}: {exc}"
+            ) from exc
+        if not repo_path.is_dir():
+            raise ValueError(f"checkpoint repository path must be a directory: {repo_path}")
+        return _inspect_checkpoint_csf_source(
+            repo_path,
+            num_shadow_experts=num_shadow_experts,
+            layer_shadow_experts=layer_shadow_experts,
+            text=text,
+        )
     return None
 
 
@@ -702,8 +903,12 @@ def _check_ember_cp_admission_rules(
     Catches recipe->Ember admission mismatches before core serialization (e.g. DP8 enabling
     CP2/4 subgroups rejected by CpPrefillContract::validate, and narrow_lanes=3 rounding to
     batch bucket 4 in ``dp_ep_cp_sharded_kv_capacities`` rejected by
-    CpShardedKvDecodeContract::validate).
+    CpShardedKvDecodeContract::validate). Also mirrors Ember's 16,384-token CP prefill
+    ceiling, strictly ascending CP subgroup declaration, sorted unique sharded-KV decode
+    capacities bounded by the 64-lane narrow-mode cap, and required narrow-mode/declared
+    CP subgroup cross-checks.
     """
+    valid_groups: list[int] = []
     if manifest_map.get("dp_ep_cp_prefill") is True:
         if _is_strict_int(world_size) and world_size not in SUPPORTED_CP_WORLD_SIZES:
             issues.append(
@@ -711,17 +916,27 @@ def _check_ember_cp_admission_rules(
                 f"only world_size in {list(SUPPORTED_CP_WORLD_SIZES)} is supported"
             )
         group_sizes = manifest_map.get("dp_ep_cp_group_sizes")
-        valid_groups: list[int] = []
         if group_sizes is not None:
             if not _is_sequence_not_bytes(group_sizes) or not group_sizes:
                 issues.append(
                     f"dp_ep_cp_group_sizes must be a non-empty list of integers in {{2, 4}}, got {group_sizes!r}"
                 )
             else:
+                previous_group = 0
+                reported_unsorted = False
                 for g in group_sizes:
                     if not _is_strict_int(g) or g not in SUPPORTED_CP_WORLD_SIZES:
                         issues.append(f"invalid dp_ep_cp_group_sizes entry {g!r}; expected 2 or 4")
                         continue
+                    if g <= previous_group:
+                        if not reported_unsorted:
+                            issues.append(
+                                f"dp_ep_cp_group_sizes ({group_sizes!r}) must be strictly ascending "
+                                "without duplicates"
+                            )
+                            reported_unsorted = True
+                    else:
+                        previous_group = g
                     if _is_strict_int(world_size) and (g > world_size or world_size % g != 0):
                         issues.append(
                             f"dp_ep_cp_group_sizes entry {g} does not divide world_size ({world_size})"
@@ -752,8 +967,25 @@ def _check_ember_cp_admission_rules(
                 f"Ember admission rejects dp_ep_cp_sharded_kv_decode for world_size={world_size}; "
                 f"only world_size in {list(SUPPORTED_CP_WORLD_SIZES)} is supported"
             )
+        narrow_lanes = manifest_map.get("dp_ep_narrow_max_fleet_concurrency", 0)
+        if not _is_strict_int(narrow_lanes) or not 0 <= narrow_lanes <= MAX_CP_SHARDED_KV_DECODE_BATCH:
+            issues.append(
+                f"dp_ep_narrow_max_fleet_concurrency ({narrow_lanes!r}) must be an integer in "
+                f"0..={MAX_CP_SHARDED_KV_DECODE_BATCH} for dp_ep_cp_sharded_kv_decode"
+            )
+            narrow_lanes = 0
+        elif narrow_lanes <= 0:
+            issues.append(
+                "Ember admission requires positive dp_ep_narrow_max_fleet_concurrency "
+                "for dp_ep_cp_sharded_kv_decode"
+            )
         group_size = manifest_map.get("dp_ep_cp_sharded_kv_group_size")
-        if group_size is not None:
+        if group_size is None:
+            issues.append(
+                "Ember admission requires dp_ep_cp_sharded_kv_group_size "
+                "for dp_ep_cp_sharded_kv_decode"
+            )
+        else:
             if not _is_strict_int(group_size) or group_size not in SUPPORTED_CP_WORLD_SIZES:
                 issues.append(
                     f"dp_ep_cp_sharded_kv_group_size ({group_size!r}) must be 2 or 4"
@@ -762,20 +994,40 @@ def _check_ember_cp_admission_rules(
                 issues.append(
                     f"dp_ep_cp_sharded_kv_group_size ({group_size}) does not divide world_size ({world_size})"
                 )
+            if (
+                _is_strict_int(group_size)
+                and group_size in SUPPORTED_CP_WORLD_SIZES
+                and manifest_map.get("dp_ep_cp_prefill") is True
+                and valid_groups
+                and group_size not in valid_groups
+            ):
+                issues.append(
+                    f"dp_ep_cp_sharded_kv_group_size ({group_size}) is not declared in "
+                    f"dp_ep_cp_group_sizes ({manifest_map.get('dp_ep_cp_group_sizes')!r})"
+                )
         caps = manifest_map.get("dp_ep_cp_sharded_kv_capacities")
-        if caps is not None:
+        if caps is None:
+            issues.append(
+                "Ember admission requires dp_ep_cp_sharded_kv_capacities "
+                "for dp_ep_cp_sharded_kv_decode"
+            )
+        else:
             if not _is_sequence_not_bytes(caps) or not caps or any(not _is_strict_int(c) or c <= 0 for c in caps):
                 issues.append(
                     f"dp_ep_cp_sharded_kv_capacities must be a non-empty list of positive ints, got {caps!r}"
                 )
             else:
+                if list(caps) != sorted(set(caps)):
+                    issues.append(
+                        f"dp_ep_cp_sharded_kv_capacities ({list(caps)!r}) must be sorted "
+                        "without duplicates"
+                    )
                 max_cap = max(caps)
                 if max_cap > MAX_CP_SHARDED_KV_DECODE_BATCH:
                     issues.append(
                         f"dp_ep_cp_sharded_kv_capacities max ({max_cap}) exceeds {MAX_CP_SHARDED_KV_DECODE_BATCH}"
                     )
-                narrow_lanes = manifest_map.get("dp_ep_narrow_max_fleet_concurrency", 0)
-                if _is_strict_int(narrow_lanes) and narrow_lanes > 0 and max_cap > narrow_lanes:
+                if narrow_lanes > 0 and max_cap > narrow_lanes:
                     issues.append(
                         f"Ember admission rejects dp_ep_cp_sharded_kv_capacities max ({max_cap}) > "
                         f"dp_ep_narrow_max_fleet_concurrency ({narrow_lanes})"
@@ -1042,6 +1294,9 @@ def _collect_manifest_contract_expectations(
         )
 
     verify_tbo_min = getattr(params, "dp_ep_verify_tbo_min_tokens", DP_EP_VERIFY_TBO_MIN_TOKENS)
+    effective_verify_tbo_min = getattr(params, "effective_dp_ep_verify_tbo_min_tokens", None)
+    if callable(effective_verify_tbo_min):
+        verify_tbo_min = effective_verify_tbo_min(world_size)
     if getattr(params, "dp_ep_verify_tbo", False):
         required["dp_ep_verify_tbo"] = True
         known_values["dp_ep_verify_tbo_min_tokens"] = verify_tbo_min
@@ -1135,16 +1390,19 @@ def _collect_manifest_contract_expectations(
         forbidden.add("prefill_ep_combine_codec")
 
     if getattr(params, "ep_shadow_experts", 0) > 0:
+        shadow_profile = getattr(params, "ep_shadow_profile", None)
         required["ep_shadow_experts"] = params.ep_shadow_experts
         required["ep_shadow_selection"] = (
-            "profile" if getattr(params, "ep_shadow_profile", None) is not None else "router_correction_bias"
+            "router_correction_bias"
+            if shadow_profile is None or ep_shadow_profile_is_budget_only_profile(shadow_profile)
+            else "profile"
         )
         if getattr(params, "ep_shadow_layer_experts", None) is not None:
             required["ep_shadow_layer_experts_preset"] = params.ep_shadow_layer_experts.strip()
         else:
             forbidden.add("ep_shadow_layer_experts_preset")
         if (
-            getattr(params, "ep_shadow_profile", None) is not None
+            shadow_profile is not None
             or getattr(params, "ep_shadow_layer_experts", None) is not None
         ):
             required.setdefault("ep_shadow_profile_sha256", None)
@@ -1218,7 +1476,7 @@ def audit_prepared_export_manifest(
         if not isinstance(entry, tuple) or len(entry) != 3:
             issues.append(f"malformed manifest_parameters entry: {entry!r}")
             continue
-        key, _scope, value = entry
+        key, raw_scope, value = entry
         if not isinstance(key, str) or not key:
             issues.append(f"manifest_parameters key must be a non-empty string, got {key!r}")
             continue
@@ -1228,6 +1486,15 @@ def audit_prepared_export_manifest(
         if key in manifest_map:
             issues.append(f"duplicate manifest parameter {key}")
             continue
+        scope = _normalize_manifest_scope(raw_scope)
+        if scope is None:
+            issues.append(f"manifest parameter {key} has unrecognized scope {raw_scope!r}")
+        else:
+            expected_scope = _EXPECTED_MANIFEST_PARAMETER_SCOPES.get(key)
+            if expected_scope is not None and scope != expected_scope:
+                issues.append(
+                    f"manifest parameter {key} has scope {scope!r}; expected {expected_scope!r}"
+                )
         manifest_map[key] = value
 
     dp_ep = bool(getattr(params, "dp_ep", False))
@@ -1251,6 +1518,13 @@ def audit_prepared_export_manifest(
             )
 
     for key, actual_val in manifest_map.items():
+        if key == "ep_ping_pong" and dp_ep:
+            if actual_val is not False:
+                issues.append(
+                    f"manifest parameter ep_ping_pong ({actual_val!r}) is unsupported; "
+                    "DeepSeek V4.1 recipe exports ping-pong disabled"
+                )
+            continue
         if key in forbidden or (
             not dp_ep and key.startswith(_DP_EP_MANIFEST_KEY_PREFIXES)
         ):

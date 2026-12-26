@@ -380,8 +380,10 @@ def test_w10f_pdl_and_ast_contracts_across_all_three_files() -> None:
         },
         PACKED_SPEC_SRC: {
             "_packed_round_prologue_kernel",
+            "_exclude_errored_submitted_kernel",
             "_build_validation_buf_kernel",
             "_apply_validation_agreement_kernel",
+            "_apply_single_rank_validation_kernel",
             "_mask_and_publish_confidence_kernel",
             "_publish_split_proposal_cohort_kernel",
             "_split_verify_cohort_prologue_kernel",
@@ -449,4 +451,4 @@ def test_w10f_pdl_and_ast_contracts_across_all_three_files() -> None:
     assert "if (top_p >= 1.0) & (min_p <= 0.0):" in vocab_text
     assert vocab_text.count("launch_pdl=use_pdl") == 4
     assert shortlist_text.count("launch_pdl=use_pdl") == 5
-    assert packed_text.count("launch_pdl=use_pdl") == 14
+    assert packed_text.count("launch_pdl=use_pdl") == 18

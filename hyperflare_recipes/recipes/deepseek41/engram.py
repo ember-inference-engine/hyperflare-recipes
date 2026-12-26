@@ -61,6 +61,51 @@ def _coalesce_row_ranges(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int
     return tuple(merged)
 
 
+#: Minimum token count at which the wide-N MXFP8 Engram projection spans multiple
+#: 64-row M tiles. The 6144x25600 ``projection_full_local`` shape has
+#: ``n=25600 > 1536``; below b12x's 2048-row MXFP8 prefill threshold the prepared
+#: query leaves ``expected_m`` unset, and the dense GEMM policy's wide-N MXFP8
+#: fallback selects the M-independent ``(64, 128)`` tile (even an explicit
+#: ``expected_m`` hint in 65..128 selects ``(32, 128)``, never ``tile_m>64``).
+#: Shapes with ``tokens > 64`` therefore have at least a second M tile that
+#: ``live_tokens_gating`` can skip when ``live_counts[0] <= 64``.
+_ENGRAM_PROJECTION_LIVE_GATING_MIN_TOKENS = 64
+
+
+def _engram_projection_live_gating_enabled(
+    *,
+    has_row_shard_indices: bool,
+    sharded: bool,
+    local_full_projection: bool,
+    tokens: int,
+    has_live_counts: bool,
+) -> bool:
+    """Return whether the Engram projection enables device live-row gating."""
+    if type(tokens) is not int or tokens < 0:
+        raise ValueError("tokens must be a non-negative integer")
+    return bool(
+        not has_row_shard_indices
+        and (not sharded or local_full_projection)
+        and tokens > _ENGRAM_PROJECTION_LIVE_GATING_MIN_TOKENS
+        and has_live_counts
+    )
+
+
+def _engram_projection_benchmark_live_tokens(tokens: int) -> int:
+    """Representative live-row count for unsharded Engram projection tuning trials.
+
+    For the newly gated 65..128-row graphs this uses the 2/3 partial-fill sample
+    clamped to ``tokens`` so a trial never passes ``live_tokens > tokens``.
+    Shapes above 128 rows keep the pre-existing ``max(128, 2/3 * tokens)`` key
+    bit-identically.
+    """
+    if type(tokens) is not int or tokens < 0:
+        raise ValueError("tokens must be a non-negative integer")
+    if tokens <= 2 * _ENGRAM_PROJECTION_LIVE_GATING_MIN_TOKENS:
+        return min(tokens, max(1, (tokens * 2) // 3))
+    return max(128, (tokens * 2) // 3)
+
+
 @dataclass(frozen=True)
 class LookaheadInputs:
     """Upcoming prefill-chunk token window consumed by graph-driven advisory prefetch."""
@@ -80,6 +125,9 @@ class LookaheadInputs:
             "lookahead_token_ids": self.lookahead_token_ids,
             "lookahead_query_lengths": self.lookahead_query_lengths,
         }
+
+    def zero_initialized_tensors(self):
+        return (self.lookahead_token_ids, self.lookahead_query_lengths)
 
 
 @dataclass(frozen=True)
@@ -557,22 +605,25 @@ class PreparedEngram:
         # `metadata.live_counts[0]` counts global live tokens, which aligns with
         # `engram.projection` rows only when rows are not sharded across ranks
         # and no cross-rank all-reduce consumes `self.partial` (which would
-        # reduce uninitialized tail rows `[live_tokens .. tokens)`). Restricting
-        # to `tokens > 128` skips single-M-tile (`tile_m=128`) decode shapes
-        # where `live_tokens_gating` cannot skip tiles, matching `attention.py`,
-        # `dspark.py`, and `decoder.py`. `_EngramMix` (`token_mask=True`) skips
-        # dead rows (`positions < 0`), so skipped projection rows are NaN-safe.
-        want_proj_live_gating = bool(
-            self.row_shard_indices is None
-            and (not self.sharded or self.local_full_projection)
-            and tokens > 128
-            and getattr(metadata, "live_counts", None) is not None
+        # reduce uninitialized tail rows `[live_tokens .. tokens)`). The
+        # `6144 -> 25600` projection (n > 1536) selects b12x's M-independent
+        # `(64, 128)` tile below the 2048-row MXFP8 prefill expected_m threshold,
+        # so `tokens > 64` spans multiple M tiles where `live_tokens_gating` can
+        # skip dead tiles; `tokens <= 64` stays on one M tile and is excluded.
+        # `_EngramMix` (`token_mask=True`) skips dead rows (`positions < 0`), so
+        # skipped projection rows are NaN-safe.
+        want_proj_live_gating = _engram_projection_live_gating_enabled(
+            has_row_shard_indices=self.row_shard_indices is not None,
+            sharded=self.sharded,
+            local_full_projection=self.local_full_projection,
+            tokens=tokens,
+            has_live_counts=getattr(metadata, "live_counts", None) is not None,
         )
         proj_live_kwargs = {}
         if want_proj_live_gating and _accepts_kwarg(QuantizedProjection, "live_tokens_gating"):
             proj_live_kwargs["live_tokens_gating"] = True
             if _accepts_kwarg(QuantizedProjection, "benchmark_live_tokens"):
-                proj_live_kwargs["benchmark_live_tokens"] = max(128, (tokens * 2) // 3)
+                proj_live_kwargs["benchmark_live_tokens"] = _engram_projection_benchmark_live_tokens(tokens)
         if self.local_full_projection:
             self.projection = QuantizedProjection(
                 self.gathered, weights["projection_full_local"], self.projected,

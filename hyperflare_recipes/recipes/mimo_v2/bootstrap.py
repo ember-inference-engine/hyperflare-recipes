@@ -59,6 +59,7 @@ from .pool import PAGE_TOKENS, ContinuationPool, continuation_layout, page_bytes
 from .frontend import chat_template_asset
 from .vision import FEATURES, PATCH_CAPACITIES, VISION_WIDTH, PreparedVision, VisionInputs, VisionScratch
 from .vision_state import PreparedVisionGeneration
+from .state_zero import zero_initialized_tensors
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from .weights import ModelWeights
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -598,6 +599,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         vision_state.arena,
         graph_buffers.chunks,
     ]
+    disposable.extend(zero_initialized_tensors(
+        requests,
+        inputs,
+        admission,
+        commands,
+        frame,
+        sequence,
+        vision_inputs,
+        vision_prefill,
+        vision_state,
+    ))
     if speculation is not None:
         disposable.append(speculation.draft_scratch)
         disposable.append(speculation.sampling_buffers.chunks)

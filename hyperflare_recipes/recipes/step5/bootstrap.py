@@ -53,12 +53,15 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .config import PAGE_TOKENS
+from .completion_zero import completion_zero_ranges
 from .contract import prepare as prepare_contract
+from .state_zero import state_zero_initialized_tensors
 from .decoder import PreparedDecoder, Scratch
 from .frontend import prepare_frontend
 from .mtp import PreparedFeedback
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .speculative import PreparedRound
+from .speculation_zero import speculation_zero_initialized_tensors
 from .vision import (
     FEATURES,
     PATCH_CAPACITIES,
@@ -69,6 +72,7 @@ from .vision import (
 from .vision_state import PreparedVisionGeneration
 from .weights import ModelWeights
 from .recipe import RECIPE, Step5Parameters
+from .vision_zero import vision_zero_initialized_tensors
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 
@@ -352,8 +356,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     channels = (collective, prefill_collective, vision_collective, vocabulary_collective, embedding_collective)
     disposable = [prefill_storage, decode_storage, vision_storage, arena.tensor, metadata, vision_state.arena,
                   weights.scale_scratch, graph_buffers.chunks, private_buffers.chunks]
+    disposable.extend(vision_zero_initialized_tensors(vision_inputs, vision_state))
     if speculation is not None:
         disposable.append(speculation.sampling_scratch)
+        disposable.extend(speculation_zero_initialized_tensors(speculation))
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward
@@ -370,7 +376,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'draft', 'vision')), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges()),
+                           *storage_ranges(disposable),
+                           *storage_ranges(state_zero_initialized_tensors(
+                               requests, admission, commands, inputs, frame, sequence)),
+                           *completion_zero_ranges(completion)),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage,
                    decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, *channels,
                    vision_inputs, vision_prefill, vision_state, vision_storage, scratch_pool, graph_buffers, private_buffers, speculation),

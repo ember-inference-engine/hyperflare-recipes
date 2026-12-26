@@ -318,6 +318,33 @@ class ReferenceExpertPreparation:
             mover.attach_predictors(dynamic_mover.predictor_config())
         return cls(modules, owners, mover=mover, extra_host_regions=[])
 
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return zero-initialized runtime state ranges for the reference export.
+
+        Static and dynamic MegaMoe host tiers own zero CTA descriptor tables (and
+        dynamic tiers own zero epoch counters); each unique MegaMoe workspace may
+        expose zero-initialized native buffer ranges; the optional expert-mover
+        runtime owns its zero queue ring, swap scratch, and zero predictor tables.
+        Values that carry placement/pointers/sentinels remain stored by each owner.
+        """
+        ranges: list[tuple[int, int]] = []
+        seen_tiers: set[int] = set()
+        seen_workspaces: set[int] = set()
+        for weights in self.weights.values():
+            tier = getattr(weights, "host_tier", None)
+            if tier is not None and id(tier) not in seen_tiers:
+                seen_tiers.add(id(tier))
+                ranges.extend(tier.zero_ranges())
+            workspace = getattr(weights, "workspace", None)
+            if workspace is not None and id(workspace) not in seen_workspaces:
+                seen_workspaces.add(id(workspace))
+                workspace_zero_ranges = getattr(workspace, "zero_ranges", None)
+                if callable(workspace_zero_ranges):
+                    ranges.extend(workspace_zero_ranges())
+        if self.mover is not None:
+            ranges.extend(self.mover.zero_ranges())
+        return tuple(ranges)
+
     def close_host_regions(self):
         """Release mapped host weights after every reader and graph has drained."""
         if self.mover is not None:

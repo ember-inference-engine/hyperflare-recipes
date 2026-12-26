@@ -900,7 +900,7 @@ def test_deepseek41_prepare_head_chunked_live_tokens_gating_and_project_head(mon
     assert len(calls) == 1
     assert calls[0][0] == (chunk_rows, hidden_dim)
     assert calls[0][2]["live_tokens_gating"] is True
-    assert calls[0][2]["benchmark_live_tokens"] == min(chunk_rows, max(128, (chunk_rows * 2) // 3))
+    assert calls[0][2]["benchmark_live_tokens"] == ds_decoder_mod._target_head_benchmark_live_rows(chunk_rows)
 
     chunk_h = torch.zeros((chunk_rows, hidden_dim), dtype=torch.bfloat16)
     chunk_out = torch.zeros((chunk_rows, vocab), dtype=torch.float32)
@@ -914,6 +914,77 @@ def test_deepseek41_prepare_head_chunked_live_tokens_gating_and_project_head(mon
         ((chunk_rows, hidden_dim), None),
         ((chunk_rows, hidden_dim), None),
     ]
+
+
+@pytest.mark.parametrize(
+    ("head_rows", "expect_gating", "expect_bench"),
+    [
+        (4, False, None),
+        (8, False, None),
+        (12, True, 8),
+        (24, True, 16),
+        (32, True, 21),
+        (48, False, None),
+        (64, False, None),
+        (80, False, None),
+        (128, False, None),
+        (160, True, 106),
+        (192, True, 128),
+    ],
+)
+def test_deepseek41_prepare_head_small_and_mid_verify_live_tokens_gating(
+    monkeypatch, head_rows, expect_gating, expect_bench
+):
+    calls = []
+
+    class _FakeProjection:
+        def __init__(self, hidden, weight, local_out, out, **kwargs):
+            calls.append((tuple(hidden.shape), kwargs))
+            self.output = out
+
+        def functional(self, **kwargs):
+            self.functional_kwargs = kwargs
+
+    monkeypatch.setattr(ds_decoder_mod, "PreparedVocabularyProjection", _FakeProjection)
+    hidden_dim, vocab = 16, 32
+    decoder = ds_decoder_mod.PreparedDecoder.__new__(ds_decoder_mod.PreparedDecoder)
+    decoder.mode = "verify"
+    decoder.scoring = None
+    decoder.scratch = SimpleNamespace(
+        hidden=torch.zeros((head_rows, hidden_dim)),
+        local_logits=torch.zeros((head_rows, vocab)),
+        logits=torch.zeros((head_rows, vocab)),
+    )
+    decoder.output_metadata = SimpleNamespace(
+        token_ids=torch.zeros((head_rows,), dtype=torch.int64),
+        sample_indices=torch.zeros((head_rows,), dtype=torch.int64),
+        live_counts=torch.tensor([max(1, head_rows // 2), 4], dtype=torch.int32),
+    )
+    decoder.weights = SimpleNamespace(
+        head=torch.zeros((vocab, hidden_dim), dtype=torch.bfloat16),
+        shard=SimpleNamespace(world_size=4),
+    )
+    decoder._compact_logits_requested = True
+    decoder._head_chunk_rows_requested = None
+    decoder._compact_head_chunk_rows_requested = None
+    decoder.head_chunk_rows = None
+    decoder.dp_ep = True
+    decoder._prepare_head(
+        vocabulary_parallel=False,
+        vocabulary_runtime=None,
+        coordinator=object(),
+        session=object(),
+        name="target",
+    )
+    assert decoder.head_live_tokens_gating is expect_gating
+    assert len(calls) == 1
+    assert calls[0][0] == (head_rows, hidden_dim)
+    if expect_gating:
+        assert calls[0][1]["live_tokens_gating"] is True
+        assert calls[0][1]["benchmark_live_tokens"] == expect_bench
+    else:
+        assert "live_tokens_gating" not in calls[0][1]
+        assert "benchmark_live_tokens" not in calls[0][1]
 
 
 @pytest.mark.parametrize(

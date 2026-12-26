@@ -13,6 +13,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+import stat
 from typing import Mapping
 
 import torch
@@ -48,6 +49,7 @@ __all__ = [
 
 DS41_NUM_LAYERS = 40
 TRELLISMX_PREDICTOR_MODEL_TAG = "deepseek41-trellismx-2.35bpw"
+MAX_MANIFEST_BYTES = 128 << 20
 _SUPPORTED_WORLD_SIZES = (1, 2, 3, 4, 6)
 _ACCEPTED_CSF_ENCODINGS = frozenset({
     "ue8m0-row-base-offset1-u32-exceptions.v1",
@@ -104,14 +106,193 @@ def has_trellismx_p8_attachment(experts: object) -> bool:
     return trellismx_p8_attachment(experts) is not None
 
 
+def _snapshot_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_regular_snapshot(path, label, max_bytes):
+    try:
+        path_before = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{label} at {path} cannot be read: {exc}") from exc
+    if not (stat.S_ISREG(path_before.st_mode) or stat.S_ISLNK(path_before.st_mode)):
+        raise ValueError(f"{label} at {path} must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if stat.S_ISREG(path_before.st_mode):
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{label} at {path} cannot be read: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{label} at {path} must be a regular file")
+            if (
+                stat.S_ISREG(path_before.st_mode)
+                and _snapshot_identity(before) != _snapshot_identity(path_before)
+            ):
+                raise ValueError(f"{label} at {path} changed while reading")
+            if before.st_size > max_bytes:
+                raise ValueError(
+                    f"{label} at {path} exceeds size limit of {max_bytes} bytes"
+                )
+            chunks = []
+            remaining = before.st_size + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"{label} at {path} cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if (
+        len(raw) != before.st_size
+        or _snapshot_identity(before) != _snapshot_identity(after)
+    ):
+        raise ValueError(f"{label} at {path} changed while reading")
+    try:
+        target = os.stat(path)
+        current = os.lstat(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{label} at {path} changed while reading") from exc
+    if (
+        not stat.S_ISREG(target.st_mode)
+        or _snapshot_identity(target) != _snapshot_identity(before)
+        or stat.S_IFMT(current.st_mode) != stat.S_IFMT(path_before.st_mode)
+        or _snapshot_identity(current) != _snapshot_identity(path_before)
+    ):
+        raise ValueError(f"{label} at {path} changed while reading")
+    if stat.S_ISREG(path_before.st_mode):
+        if _snapshot_identity(current) != _snapshot_identity(before):
+            raise ValueError(f"{label} at {path} changed while reading")
+    else:
+        try:
+            target_final = os.stat(path)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{label} at {path} changed while reading") from exc
+        if (
+            not stat.S_ISREG(target_final.st_mode)
+            or _snapshot_identity(target_final) != _snapshot_identity(before)
+        ):
+            raise ValueError(f"{label} at {path} changed while reading")
+    return raw
+
+
+def _read_manifest_if_present(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise ValueError(f"TrellisMX manifest at {path} cannot be inspected: {exc}") from exc
+    return _read_regular_snapshot(path, "TrellisMX manifest", MAX_MANIFEST_BYTES)
+
+
+def _hash_regular_file(path):
+    try:
+        path_before = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(
+            f"TrellisMX sidecar file at {path} cannot be read: {exc}"
+        ) from exc
+    if not (stat.S_ISREG(path_before.st_mode) or stat.S_ISLNK(path_before.st_mode)):
+        raise ValueError(f"TrellisMX sidecar file at {path} must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if stat.S_ISREG(path_before.st_mode):
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(
+            f"TrellisMX sidecar file at {path} cannot be read: {exc}"
+        ) from exc
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(
+                    f"TrellisMX sidecar file at {path} must be a regular file"
+                )
+            if (
+                stat.S_ISREG(path_before.st_mode)
+                and _snapshot_identity(before) != _snapshot_identity(path_before)
+            ):
+                raise ValueError(
+                    f"TrellisMX sidecar file at {path} changed while hashing"
+                )
+            remaining = before.st_size + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(
+                f"TrellisMX sidecar file at {path} cannot be read: {exc}"
+            ) from exc
+    finally:
+        os.close(fd)
+    if (
+        total != before.st_size
+        or _snapshot_identity(before) != _snapshot_identity(after)
+    ):
+        raise ValueError(f"TrellisMX sidecar file at {path} changed while hashing")
+    try:
+        target = os.stat(path)
+        current = os.lstat(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"TrellisMX sidecar file at {path} changed while hashing"
+        ) from exc
+    if (
+        not stat.S_ISREG(target.st_mode)
+        or _snapshot_identity(target) != _snapshot_identity(before)
+        or stat.S_IFMT(current.st_mode) != stat.S_IFMT(path_before.st_mode)
+        or _snapshot_identity(current) != _snapshot_identity(path_before)
+    ):
+        raise ValueError(f"TrellisMX sidecar file at {path} changed while hashing")
+    if stat.S_ISREG(path_before.st_mode):
+        if _snapshot_identity(current) != _snapshot_identity(before):
+            raise ValueError(
+                f"TrellisMX sidecar file at {path} changed while hashing"
+            )
+    else:
+        try:
+            target_final = os.stat(path)
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"TrellisMX sidecar file at {path} changed while hashing"
+            ) from exc
+        if (
+            not stat.S_ISREG(target_final.st_mode)
+            or _snapshot_identity(target_final) != _snapshot_identity(before)
+        ):
+            raise ValueError(
+                f"TrellisMX sidecar file at {path} changed while hashing"
+            )
+    return digest.hexdigest()
+
+
 def _compute_manifest_sha256(sidecar_dir: Path, files: list[Path]) -> str:
     for cand in (sidecar_dir.parent / "manifest.json", sidecar_dir / "manifest.json"):
-        if cand.is_file():
-            return hashlib.sha256(cand.read_bytes()).hexdigest()
+        raw_manifest = _read_manifest_if_present(cand)
+        if raw_manifest is not None:
+            return hashlib.sha256(raw_manifest).hexdigest()
 
     def _hash_one(path: Path) -> str:
-        with path.open("rb") as fh:
-            return hashlib.file_digest(fh, "sha256").hexdigest()
+        return _hash_regular_file(path)
 
     if len(files) <= 1:
         file_digests = [_hash_one(path) for path in files]
@@ -124,6 +305,46 @@ def _compute_manifest_sha256(sidecar_dir: Path, files: list[Path]) -> str:
     for path, content_sha in zip(files, file_digests):
         digest.update(f"{path.name}:{content_sha}\n".encode())
     return digest.hexdigest()
+
+
+def _candidate_directory(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"TrellisMX sidecar directory {path} cannot be inspected: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"TrellisMX sidecar directory {path} cannot be read: {exc}") from exc
+        if not stat.S_ISDIR(target.st_mode):
+            raise ValueError(f"TrellisMX sidecar path {path} is not a directory")
+        return True
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"TrellisMX sidecar path {path} is not a directory")
+    return True
+
+
+def _regular_sidecar_file(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"TrellisMX sidecar file {path} cannot be inspected: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"TrellisMX sidecar file {path} cannot be read: {exc}") from exc
+        if not stat.S_ISREG(target.st_mode):
+            raise ValueError(f"TrellisMX sidecar file {path} is not a regular file")
+        return True
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"TrellisMX sidecar file {path} is not a regular file")
+    return True
 
 
 def resolve_trellismx_source(
@@ -154,14 +375,14 @@ def resolve_trellismx_source(
 
     for name, expected_src_tp in candidates:
         cand = base / name
-        if not cand.is_dir():
+        if not _candidate_directory(cand):
             continue
         expected_files: list[Path] = []
         missing: list[str] = []
         for layer in range(num_layers):
             for rank in range(expected_src_tp):
                 path = cand / f"layer-{layer:03d}-rank-{rank}.safetensors"
-                if not path.is_file():
+                if not _regular_sidecar_file(path):
                     missing.append(path.name)
                 else:
                     expected_files.append(path)

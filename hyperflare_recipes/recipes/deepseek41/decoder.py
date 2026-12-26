@@ -65,22 +65,52 @@ from .steering import LayerSteering, steer_attention, steer_shared_expert
 from .trellismx import has_trellismx_p8_attachment
 from .config import DP_EP_VERIFY_TBO_MIN_TOKENS
 from .head_collapse import HEAD_COLLAPSE_CHUNK_ROWS, collapse_chunk_bounds
+from .mhc_stream_init import init_mhc_streams
 
 
-def _normalized_head(residual, mix, weight, eps):
+def _needs_initial_selection(layers, index_capture_layers=(), *, stop_at_boundary: bool = False) -> bool:
+    """Return whether any layer can read ``selection[0]`` before a selector populates it."""
+    captured = set(index_capture_layers)
+    for index, layer in enumerate(layers):
+        if stop_at_boundary and getattr(layer, "boundary", None) is not None:
+            return False
+        attn = getattr(layer, "attention", None)
+        if attn is None:
+            return True
+        if getattr(attn, "dfly_indexed", False):
+            return True
+        if getattr(attn, "selectors", None):
+            return False
+        if getattr(attn, "ratio", 0) or index in captured:
+            return True
+    return False
+
+
+def _normalized_head(residual, mix, weight, eps, sample_indices=None):
     """Keep the BF16 rounding boundary between hyperconnection collapse and RMSNorm."""
-    rows = residual.shape[0]
+    rows = residual.shape[0] if sample_indices is None else sample_indices.shape[0]
     if rows <= HEAD_COLLAPSE_CHUNK_ROWS:
-        collapsed = (residual.float() * mix[:, :, None]).sum(1).bfloat16()
+        if sample_indices is None:
+            res_tile, mix_tile = residual, mix
+        else:
+            res_tile, mix_tile = residual[sample_indices], mix[sample_indices]
+        collapsed = (res_tile.float() * mix_tile[:, :, None]).sum(1).bfloat16()
         hidden = torch.empty_like(collapsed)
         normalize(collapsed, weight, hidden, eps)
         return hidden
 
-    # Normalize directly into the final rows, without assembling a second
-    # full-sized BF16 tensor or copying a tile of normalized output.
+    # Gather and normalize directly into the final rows per tile, avoiding both
+    # a full-sized `(rows, 4, hidden)` BF16 sample gather and a full FP32 tile.
     hidden = torch.empty((rows, residual.shape[-1]), dtype=torch.bfloat16, device=residual.device)
     for start, end in collapse_chunk_bounds(rows):
-        collapsed = (residual[start:end].float() * mix[start:end, :, None]).sum(1).bfloat16()
+        if sample_indices is None:
+            res_tile = residual[start:end]
+            mix_tile = mix[start:end]
+        else:
+            indices = sample_indices[start:end]
+            res_tile = residual[indices]
+            mix_tile = mix[indices]
+        collapsed = (res_tile.float() * mix_tile[:, :, None]).sum(1).bfloat16()
         normalize(collapsed, weight, hidden[start:end], eps)
     return hidden
 
@@ -165,6 +195,7 @@ class Scratch:
     """BF16 decoder activations and FP32 target vocabulary logits."""
 
     logits_dtype = torch.float32
+    _include_attention_indexer = True
 
     embedding: torch.Tensor
     residual: torch.Tensor
@@ -201,13 +232,17 @@ class Scratch:
     @classmethod
     def allocate(cls, tokens, samples, world, device, *, experts=384, top_k=6,
                  candidate_tokens=None, local_logits_rows=None, full_logits_rows=None,
-                 examples=None, include_engram=True):
+                 examples=None, include_engram=True, dp_ep: bool = False,
+                 engram_needs_gathered=True):
         from .attention_logits_overlay import (
             DEDICATED_ATTENTION_ROLES,
             OVERLAY_ALIGNMENT,
             align_up,
             plan_overlay,
         )
+
+        if type(dp_ep) is not bool:
+            raise TypeError("dp_ep must be a boolean")
 
         def alloc(role, shape, dtype=torch.bfloat16):
             if examples is not None:
@@ -231,26 +266,50 @@ class Scratch:
         resolved_device = _canonical_device(device)
         use_overlay = local_rows > 0 and resolved_device.type != "meta"
         prior_slab = None
+        external_local = False
         if use_overlay and examples is not None:
             existing_local = examples.get(("scratch.local_logits", cls.logits_dtype, resolved_device))
             prior_slab = examples.get((slab_role, torch.uint8, resolved_device))
             # Preserve an existing external alias (for example a BF16 draft-logits view
             # placed inside target FP32 storage) instead of allocating a duplicate slab.
+            # When full vocabulary logits also need storage, keep the external local alias
+            # off the slab and still overlay the live attention phase with full logits.
+            existing_local_ptr = (
+                existing_local.untyped_storage().data_ptr()
+                if isinstance(existing_local, torch.Tensor)
+                else None
+            )
+            prior_slab_ptr = (
+                prior_slab.untyped_storage().data_ptr()
+                if isinstance(prior_slab, torch.Tensor)
+                else None
+            )
             if (
                 isinstance(existing_local, torch.Tensor)
                 and existing_local.numel() >= local_rows * vocabulary
-                and (
-                    not isinstance(prior_slab, torch.Tensor)
-                    or existing_local.untyped_storage().data_ptr()
-                    != prior_slab.untyped_storage().data_ptr()
-                )
+                and existing_local_ptr != prior_slab_ptr
             ):
-                use_overlay = False
+                foreign_attention = any(
+                    isinstance(key, tuple) and key
+                    and isinstance(key[0], str)
+                    and key[0].startswith("attn.")
+                    and key[0] not in DEDICATED_ATTENTION_ROLES
+                    and isinstance(value, torch.Tensor)
+                    and value.untyped_storage().data_ptr() != prior_slab_ptr
+                    for key, value in examples.items()
+                )
+                if full_logits_rows != 0 and not foreign_attention:
+                    external_local = True
+                else:
+                    use_overlay = False
 
         slab = None
         overlay = None
         overlaid_attention_specs = ()
         existing_slab_attention = {}
+        include_attention_indexer = bool(
+            getattr(cls, "_include_attention_indexer", True)
+        )
         prior_slab_ptr = (
             prior_slab.untyped_storage().data_ptr()
             if isinstance(prior_slab, torch.Tensor)
@@ -264,6 +323,10 @@ class Scratch:
                 (role, shape, dtype)
                 for role, shape, dtype, _ in attention_specs
                 if role not in DEDICATED_ATTENTION_ROLES
+                and (
+                    include_attention_indexer
+                    or role not in AttentionScratch.ATTENTION_INDEXER_ROLES
+                )
             )
             attention_entries = []
             for role, shape, dtype in overlaid_attention_specs:
@@ -279,9 +342,11 @@ class Scratch:
                             role_bytes, existing_attn.numel() * _dtype_itemsize(dtype)
                         )
                 attention_entries.append((role, role_bytes))
-            logits_entries = [
-                ("scratch.local_logits", local_rows * vocabulary * _dtype_itemsize(cls.logits_dtype))
-            ]
+            logits_entries = []
+            if not external_local:
+                logits_entries.append(
+                    ("scratch.local_logits", local_rows * vocabulary * _dtype_itemsize(cls.logits_dtype))
+                )
             if full_logits_rows != 0:
                 logits_entries.append(
                     ("scratch.logits", logits_rows * 129280 * _dtype_itemsize(cls.logits_dtype))
@@ -331,15 +396,18 @@ class Scratch:
         attention = AttentionScratch.allocate(
             tokens, world, device, candidate_tokens=candidate_tokens, examples=examples,
             overlay_allocator=attention_overlay_allocator if use_overlay else None,
+            include_indexer=include_attention_indexer,
         )
         attention_output = alloc("scratch.attention_output", (tokens, 5120))
         mlp_output = alloc("scratch.mlp_output", (tokens, 5120))
-        hidden = alloc("scratch.hidden", (samples, 5120))
         if use_overlay:
-            local_logits = _typed_slab_view(
-                slab, overlay.logits.offsets["scratch.local_logits"],
-                (local_rows, vocabulary), cls.logits_dtype,
-            )
+            if external_local:
+                local_logits = alloc("scratch.local_logits", (local_rows, vocabulary), cls.logits_dtype)
+            else:
+                local_logits = _typed_slab_view(
+                    slab, overlay.logits.offsets["scratch.local_logits"],
+                    (local_rows, vocabulary), cls.logits_dtype,
+                )
             if examples is None:
                 if full_logits_rows == 0:
                     logits = local_logits
@@ -361,13 +429,18 @@ class Scratch:
                 itemsize = _dtype_itemsize(cls.logits_dtype)
                 local_key = ("scratch.local_logits", cls.logits_dtype, resolved_device)
                 existing_local = examples.get(local_key)
-                if not isinstance(existing_local, torch.Tensor) or existing_local.numel() < local_logits.numel():
-                    examples[local_key] = local_logits
-                elif slab_grew and existing_local.untyped_storage().data_ptr() == prior_ptr:
-                    examples[local_key] = _typed_slab_view(
-                        backing_slab, 0, tuple(existing_local.shape), cls.logits_dtype
-                    )
-                registered_local = examples[local_key]
+                if external_local:
+                    # The caller seeded a view into external target-logits storage; keep it
+                    # untouched instead of rehoming it onto this draft slab.
+                    registered_local = existing_local
+                else:
+                    if not isinstance(existing_local, torch.Tensor) or existing_local.numel() < local_logits.numel():
+                        examples[local_key] = local_logits
+                    elif slab_grew and existing_local.untyped_storage().data_ptr() == prior_ptr:
+                        examples[local_key] = _typed_slab_view(
+                            backing_slab, 0, tuple(existing_local.shape), cls.logits_dtype
+                        )
+                    registered_local = examples[local_key]
                 reserved_local_end = align_up(
                     registered_local.storage_offset() * itemsize + registered_local.numel() * itemsize,
                     OVERLAY_ALIGNMENT,
@@ -400,7 +473,9 @@ class Scratch:
                                 examples.pop(logits_key, None)
                 else:
                     logits_bytes = logits_rows * 129280 * itemsize
-                    min_full_offset = max(overlay.logits.offsets["scratch.logits"], reserved_local_end)
+                    min_full_offset = overlay.logits.offsets["scratch.logits"]
+                    if not external_local:
+                        min_full_offset = max(min_full_offset, reserved_local_end)
                     if min_full_offset + logits_bytes <= slab_bytes:
                         logits = _typed_slab_view(
                             backing_slab, min_full_offset, (logits_rows, 129280), cls.logits_dtype
@@ -438,19 +513,47 @@ class Scratch:
             else:
                 logits = alloc("scratch.logits", (samples, 129280), cls.logits_dtype)
         embedding = alloc("scratch.embedding", (tokens, 5120))
+        engram_kwargs = {} if engram_needs_gathered else {"needs_gathered": False}
         engram = (
-            EngramScratch.allocate(tokens, device, world=world, buffers=sub_buffers("scratch.engram"))
+            EngramScratch.allocate(
+                tokens, device, world=world, buffers=sub_buffers("scratch.engram"),
+                **engram_kwargs,
+            )
             if include_engram
             else None
         )
-        shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device, buffers=sub_buffers("scratch.shared"))
+        from .scratch_lifetime import alias_shared_mlp_declaration
+
+        shared_views = alias_shared_mlp_declaration(
+            tokens=tokens,
+            hidden_size=5120,
+            intermediate_size=2304 // world,
+            query=attention.query,
+            attended=attention.attended,
+            output=attention.output,
+            examples=examples,
+        )
+        if shared_views is not None and all(
+            name in getattr(MLPScratch, "__dataclass_fields__", {})
+            for name in ("gate_up", "intermediate", "output")
+        ):
+            shared = MLPScratch(*shared_views)
+        else:
+            shared = MLPScratch.allocate(
+                tokens, 5120, 2304 // world, device, buffers=sub_buffers("scratch.shared")
+            )
         router_logits = alloc(f"scratch.router_logits.{experts}", (tokens, experts), torch.float32)
         router = RouterScratch.allocate(
             tokens, device, experts=experts, top_k=top_k, buffers=sub_buffers("scratch.router")
         )
-        routed = alloc("scratch.routed", (tokens, 5120))
-        partial = alloc("scratch.mlp_partial", (tokens, 5120))
-        from .scratch_lifetime import alias_scratch_lifetime_slabs
+        if not dp_ep:
+            routed = alloc("scratch.routed", (tokens, 5120))
+            partial = alloc("scratch.mlp_partial", (tokens, 5120))
+        from .scratch_lifetime import (
+            alias_decoder_hidden_declaration,
+            alias_dp_ep_dead_scratch_slabs,
+            alias_scratch_lifetime_slabs,
+        )
 
         embedding, attention_output, mlp_output, attention_hc, ffn_hc = alias_scratch_lifetime_slabs(
             tokens=tokens,
@@ -462,6 +565,26 @@ class Scratch:
             attention_hc=attention_hc,
             ffn_hc=ffn_hc,
         )
+        if dp_ep:
+            # No scratch.routed / scratch.mlp_partial declaration is ever allocated
+            # in DP-EP: both views point directly at the embedding backing tensor.
+            embedding, routed, partial = alias_dp_ep_dead_scratch_slabs(
+                tokens=tokens,
+                hidden_size=5120,
+                examples=examples,
+                embedding=embedding,
+                routed=embedding,
+                mlp_partial=embedding,
+            )
+        hidden = alias_decoder_hidden_declaration(
+            tokens=tokens,
+            hidden_size=5120,
+            samples=samples,
+            examples=examples,
+            embedding=embedding,
+            dtype=torch.bfloat16,
+            allocate_hidden=lambda: alloc("scratch.hidden", (samples, 5120)),
+        )
         return cls(embedding, residual, engram_residual, engram, pre_mix, attn_mix, attention_hc, ffn_hc,
             attention, attention_output, shared, router_logits, router, routed, partial, mlp_output,
             hidden, local_logits, logits)
@@ -472,6 +595,18 @@ class DraftScratch(Scratch):
     """Retain BF16 proposal logits independently of FP32 target logits."""
 
     logits_dtype = torch.bfloat16
+    _include_attention_indexer = False
+
+    @classmethod
+    def allocate(cls, *args, include_engram=False, **kwargs):
+        """Allocate proposal scratch without the target-only Engram workspace.
+
+        DSpark and DFly2 draft layers are loaded with ``draft=True`` and never
+        carry Engram weights, so their PreparedLayer instances never read
+        ``scratch.engram`` or ``scratch.engram_residual``. An explicit
+        ``include_engram=True`` is still honored for callers that need it.
+        """
+        return super().allocate(*args, include_engram=include_engram, **kwargs)
 
 
 def _is_dma_runtime(runtime):
@@ -729,15 +864,15 @@ def _canonical_device(device) -> torch.device:
     return resolved
 
 
-def _suffix_output_scratch(examples, capacity: int, output_world: int, device):
+def _suffix_output_scratch(examples, capacity: int, output_world: int, device, *, dp_ep: bool = False):
     """Allocate or reuse suffix-packed decoder scratch without Engram or logits."""
     if examples is None:
         return Scratch.allocate(
             capacity, 0, output_world, device,
-            local_logits_rows=0, full_logits_rows=0, include_engram=False,
+            local_logits_rows=0, full_logits_rows=0, include_engram=False, dp_ep=dp_ep,
         )
     output_device = _canonical_device(device)
-    output_key = ("decoder.output_scratch", capacity, output_world, output_device)
+    output_key = ("decoder.output_scratch", capacity, output_world, output_device, bool(dp_ep))
     if output_key not in examples:
         # Keep suffix declaration tensors in a dedicated sub-dict so different suffix
         # capacities share backing storage without ever aliasing encoder scratch.
@@ -747,7 +882,7 @@ def _suffix_output_scratch(examples, capacity: int, output_world: int, device):
         examples[output_key] = Scratch.allocate(
             capacity, 0, output_world, output_device,
             local_logits_rows=0, full_logits_rows=0,
-            examples=output_examples, include_engram=False,
+            examples=output_examples, include_engram=False, dp_ep=dp_ep,
         )
     return examples[output_key]
 
@@ -1481,6 +1616,73 @@ def _slice_encoded_bases(encoded_bases, start: int, end: int):
     return (vals[start:end], srows[:, start:end], smma[:, start // 128:end // 128])
 
 
+def _pad_tail_encoded_bases(encoded_bases, start: int, strip_len: int, strip_tokens: int):
+    """Pad a final unaligned MXFP8 encoded-base tail to a full 128-row-aligned strip.
+
+    The split-mHC producer quantizes the real ``tokens`` rows only, while the
+    shared-expert projection is prepared for ``strip_tokens`` rows and therefore
+    supplies a padded tail ``norm_s`` to match its fixed output shape. Real tail
+    rows reuse the producer's FP8 values and MMA scales bit-for-bit; padding uses
+    single functional ``F.pad`` kernels (one for values, one for MMA scales unless
+    the source already fills the required tile count) with zero FP8 values and
+    neutral UE8M0 unit scales (127), matching the producer's own padded M-tile
+    tail convention. The companion row-major scales are unused by the preencoded
+    shared projection (which consumes only values and MMA scales), so they stay a
+    zero-copy slice of the real tail rows instead of allocating a padded copy.
+    """
+    if encoded_bases is None:
+        return None
+    if strip_tokens % 128 != 0:
+        raise ValueError(
+            f"padded MXFP8 shared prequant strip width {strip_tokens} must be a multiple of 128"
+        )
+    if start % 128 != 0:
+        raise ValueError(f"MXFP8 encoded base tail start {start} must be 128-row aligned")
+    if not 0 < strip_len < strip_tokens:
+        raise ValueError(
+            f"MXFP8 encoded base tail must be a nonempty partial strip, got {strip_len}/{strip_tokens}"
+        )
+    vals, srows, smma = encoded_bases
+    source_tiles = (strip_len + 127) // 128
+    start_tile = start // 128
+    if start + strip_len > vals.shape[0] or start + strip_len > srows.shape[1]:
+        raise ValueError(
+            f"MXFP8 encoded bases do not cover tail slice [{start}, {start + strip_len})"
+        )
+    if start_tile + source_tiles > smma.shape[1]:
+        raise ValueError(
+            f"MXFP8 encoded MMA scales do not cover tail strip tiles [{start_tile}, {start_tile + source_tiles})"
+        )
+    pad_rows = strip_tokens - strip_len
+    tail_vals = torch.nn.functional.pad(
+        vals[start:start + strip_len].view(torch.uint8),
+        (0, 0, 0, pad_rows),
+        value=0,
+    ).view(vals.dtype)
+    tail_srows = srows[:, start:start + strip_len]
+    tail_tiles = strip_tokens // 128
+    if source_tiles == tail_tiles:
+        tail_smma = smma[:, start_tile:start_tile + tail_tiles]
+    else:
+        pad_tiles = tail_tiles - source_tiles
+        flat_smma = smma[:, start_tile:start_tile + source_tiles].reshape(
+            smma.shape[0], source_tiles, -1
+        )
+        tail_smma = torch.nn.functional.pad(
+            flat_smma, (0, 0, 0, pad_tiles), value=127
+        ).view(smma.shape[0], tail_tiles, *smma.shape[2:])
+    return (tail_vals, tail_srows, tail_smma)
+
+
+def _slice_dp_ep_shared_encoded_bases(encoded_bases, start: int, strip_len: int, strip_tokens: int):
+    """Return prequantized shared-expert bases for one DP-EP strip, padding a partial tail."""
+    if encoded_bases is None:
+        return None
+    if strip_len == strip_tokens:
+        return _slice_encoded_bases(encoded_bases, start, start + strip_tokens)
+    return _pad_tail_encoded_bases(encoded_bases, start, strip_len, strip_tokens)
+
+
 def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
     """Return the BF16 mean across 4 hyperconnection streams matching ATen FP32 order."""
     if residual.ndim == 3 and residual.shape[1] == 4:
@@ -1491,8 +1693,66 @@ def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
     return residual.float().mean(1).bfloat16()
 
 
+_DP_EP_CP_ROUTER_LIVE_GATING_MIN_ROWS = 32
+
+
+def _dp_ep_cp_benchmark_live_tokens(rows: int) -> int:
+    """Return the partial-fill live-row representative for DP-EP CP prefill operators."""
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError("rows must be a positive integer")
+    return min(rows, max(1, (rows * 2) // 3))
+
+
+def _dp_ep_cp_router_live_gating_enabled(
+    mode: str,
+    rows: int,
+    *,
+    has_live_counts: bool,
+) -> bool:
+    """Return whether the DP-EP CP prefill router projection enables live-row gating.
+
+    The ``dp_ep_cp`` runtime path routes both single-channel and two-strip TBO
+    prefill halves through ``_route_half``, which forwards each half's device
+    live count to the projection.
+    """
+    if isinstance(rows, bool) or not isinstance(rows, int):
+        raise ValueError("rows must be an integer")
+    return bool(
+        mode == "prefill"
+        and has_live_counts
+        and rows >= _DP_EP_CP_ROUTER_LIVE_GATING_MIN_ROWS
+    )
+
+
 _DP_EP_PREFILL_TBO_MIN_TOKENS = 1024
 _DP_EP_TBO_RESERVE_SMS = 8
+
+
+
+_DP_EP_CP_MHC_LIVE_GATING_MIN_ROWS = 32
+
+
+def _dp_ep_cp_mhc_benchmark_live_tokens(rows: int) -> int:
+    """Return the partial-fill live-row representative for dp_ep_cp mHC tuning."""
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError("rows must be a positive integer")
+    return min(rows, max(1, (rows * 2) // 3))
+
+
+def _dp_ep_cp_mhc_live_gating_enabled(
+    mode: str,
+    rows: int,
+    *,
+    has_live_counts: bool,
+) -> bool:
+    """Return whether the dp_ep_cp prefill mHC pre/post kernels enable live gating."""
+    if isinstance(rows, bool) or not isinstance(rows, int):
+        raise ValueError("rows must be an integer")
+    return bool(
+        mode == "prefill"
+        and has_live_counts
+        and rows >= _DP_EP_CP_MHC_LIVE_GATING_MIN_ROWS
+    )
 
 
 def _resolve_dp_ep_layer_codecs(
@@ -1631,6 +1891,7 @@ def _dp_ep_benchmark_live_tokens(
     max_ep_tokens: int,
     num_experts: int,
     top_k: int,
+    mode: str,
 ) -> int | None:
     """Resolve the P5 ``benchmark_live_tokens`` representative for DP-EP routed experts.
 
@@ -1643,15 +1904,28 @@ def _dp_ep_benchmark_live_tokens(
     prequantized M128 routed-row crossover (``max(32 * num_experts, 2048)``, matching
     ``b12x.moe.fused_moe._impl._heuristic_moe_decode_config``):
 
-    - Shapes at or above the M128 crossover (Target ``T >= 128`` / ``ep_nom >= 512``,
-      including C128-C1024, ``terminal_prefill`` 128-token suffixes, and wide packed
-      prefill; Draft ``proposal{64,128,256}x6``) retain the ``1024`` floor
-      (preserving C225/Aider, wide prefill gains, and warm P5 cache hits).
-    - Shapes strictly below the M128 crossover (Target ``T <= 96`` / ``ep_nom <= 384``,
-      covering all C64 verify/decode graphs; Draft ``proposal{1..32}x6``) coalesce
-      onto a single SM-saturating small-M band capped at ``256`` tokens (strictly
-      below the M128 crossover), keeping ``dynamic_tile_m=64`` and inline CSF scales
-      while adding only 2 P5 obligations (1 Target + 1 Draft) across the full catalog.
+    - Shapes strictly above the M128 crossover (Target ``T >= 129`` for ``E=96`` at
+      world 4, C128-C1024, and wide packed prefill; Draft proposal shapes at or above
+      the crossover) and exact-equality prefill graphs (the 128-token
+      ``terminal_prefill`` suffix) retain the ``1024`` floor (preserving wide prefill
+      gains and warm P5 cache hits).
+    - Shapes strictly below the M128 crossover (Target ``T <= 96``, Draft
+      ``proposal{1..32}``) and exact-equality non-prefill graphs (Target ``T=128,
+      E=96, top_k=6`` where ``ep_nom * top_k == 32 * E == 3072`` on decode/verify)
+      coalesce onto a single SM-saturating small-M band capped at ``256`` tokens,
+      keeping ``dynamic_tile_m=64`` and inline CSF scales while adding only 2 P5
+      obligations (1 Target + 1 Draft) across the full catalog.
+
+    Exact equality is split by ``mode``: decode/verify/draft graphs share the same
+    small-M obligation (and the same ``reserve_sms`` P5 key) already created by their
+    ``T <= 96`` siblings, adding no cold P5 key, while prefill graphs (including the
+    128-token ``terminal_prefill`` suffix) keep the existing ``1024`` mapping. This is
+    a benchmark representative and obligation alignment, not a precision change.
+    ``b12x`` P5 races both ``dynamic_tile_m=64`` and ``128`` even at a 256-token
+    representative: ``c32``'s 15 shadowed ``E=98`` layers already mapped below the
+    crossover and still selected M128 in P5, so their selection is unchanged and
+    remains measured. The measured M64/M128 rows are ``214.6 + 103.1 = 317.7`` versus
+    ``234.6 + 119.0 = 353.6 us`` on SM120 ``c32``.
 
     Returns ``None`` when ``ep_bench_target >= max_ep_tokens`` (full-capacity tuning).
     """
@@ -1664,6 +1938,8 @@ def _dp_ep_benchmark_live_tokens(
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{label} must be a positive integer")
+    if mode not in ("prefill", "decode", "verify", "draft"):
+        raise ValueError("mode must be 'prefill', 'decode', 'verify', or 'draft'")
 
     ep_nom_tokens = world_size * max_local_tokens
     if max_ep_tokens <= ep_nom_tokens:
@@ -1675,7 +1951,10 @@ def _dp_ep_benchmark_live_tokens(
         _DP_EP_M128_ROWS_PER_EXPERT * num_experts,
         _DP_EP_M128_MIN_ROUTED_ROWS,
     )
-    if ep_nom_tokens * top_k >= m128_crossover_rows:
+    routed_rows = ep_nom_tokens * top_k
+    if routed_rows > m128_crossover_rows or (
+        routed_rows == m128_crossover_rows and mode == "prefill"
+    ):
         ep_bench_target = min(
             max_ep_tokens,
             max(ep_nom_tokens, _DP_EP_HETERO_M128_BENCH_FLOOR_TOKENS),
@@ -1734,6 +2013,114 @@ def filter_local_ep_routes(
     local_ids = torch.where(owned, mapped, -1).to(route_ids.dtype)
     local_weights = route_weights.masked_fill(~owned, 0.0)
     return local_ids, local_weights
+
+
+#: Minimum token count for mHC and router live-row gating (matches ReadOnlyFnPartial and prefill_router tile_m=32).
+_LAYER_MHC_LIVE_GATING_MIN_TOKENS = 32
+_LAYER_ROUTER_LIVE_GATING_MIN_TOKENS = 32
+#: Minimum token count for shared-MLP MXFP8 live-row gating (matches SM120 DenseGemmKernel M-tile granularity).
+_LAYER_SHARED_LIVE_GATING_MIN_TOKENS = 64
+
+
+def _layer_benchmark_live_tokens(rows: int) -> int:
+    """Return the partial-fill live-row representative for layer operator tuning.
+
+    Uses ``(rows * 2) // 3`` clamped to ``[1, rows]`` so buckets below 192 rows
+    benchmark partial fill rather than saturating to capacity, while keeping
+    ``rows >= 192`` equal to ``max(128, (rows * 2) // 3)``.
+    """
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError("rows must be a positive integer")
+    return min(rows, max(1, (rows * 2) // 3))
+
+
+def _layer_mhc_live_gating_enabled(
+    mode: str | None,
+    tokens: int,
+    *,
+    has_live_counts: bool,
+    dp_ep_cp: bool,
+    row_shard_dma: bool,
+    row_shard_roce: bool,
+    pipelined_attn_hc: bool,
+    pipelined_ffn: bool,
+    pipelined_attn: object,
+) -> bool:
+    """Return whether PreparedLayer mHC kernels enable device live-row gating."""
+    if isinstance(tokens, bool) or not isinstance(tokens, int):
+        raise ValueError("tokens must be an integer")
+    return bool(
+        mode in ("verify", "prefill", "draft")
+        and has_live_counts
+        and tokens >= _LAYER_MHC_LIVE_GATING_MIN_TOKENS
+        and not dp_ep_cp
+        and not row_shard_dma
+        and not row_shard_roce
+        and not pipelined_attn_hc
+        and not pipelined_ffn
+        and pipelined_attn is None
+    )
+
+
+def _layer_router_live_gating_enabled(
+    mode: str | None,
+    rows: int,
+    *,
+    has_valid_tokens: bool,
+) -> bool:
+    """Return whether PreparedLayer router_projection enables device live-row gating."""
+    if isinstance(rows, bool) or not isinstance(rows, int):
+        raise ValueError("rows must be an integer")
+    return bool(
+        mode in ("verify", "prefill", "draft")
+        and has_valid_tokens
+        and rows >= _LAYER_ROUTER_LIVE_GATING_MIN_TOKENS
+    )
+
+
+def _layer_shared_live_gating_enabled(
+    mode: str | None,
+    rows: int,
+    *,
+    has_valid_tokens: bool,
+    use_concurrent_shared: bool,
+) -> bool:
+    """Return whether PreparedLayer shared MLP enables device live-row gating."""
+    if isinstance(rows, bool) or not isinstance(rows, int):
+        raise ValueError("rows must be an integer")
+    return bool(
+        mode in ("verify", "prefill", "draft")
+        and has_valid_tokens
+        and not use_concurrent_shared
+        and rows >= _LAYER_SHARED_LIVE_GATING_MIN_TOKENS
+    )
+
+
+#: Shared-MLP live-row gating floor for the ``dp_ep_cp`` packed-prefill branch.
+#: Matches the 64-row b12x MXFP8 shared-MLP M tile and the decode-branch
+#: threshold in ``_layer_shared_live_gating_enabled``; rows below 64 cannot
+#: skip a whole tile, so enabling gating there only adds tuning obligations.
+_DP_EP_CP_SHARED_LIVE_GATING_MIN_TOKENS = 64
+
+
+def _dp_ep_cp_shared_live_kwargs(rows: int, has_valid_tokens: bool) -> dict:
+    """Return ``PreparedMLP`` live-row gating kwargs for a ``dp_ep_cp`` shard.
+
+    ``_run_dp_ep_cp`` forwards the per-half live count to ``self.shared``, so
+    enabling device gating at 64 rows lets 65..191-row CP4 prefill/terminal
+    buckets skip their trailing 64-row M tiles. Keep the P5 benchmark
+    representative clamped to ``[1, rows]`` (``min(rows, max(1, 2/3))``) so
+    those buckets tune partial fill instead of saturating at 128 rows; rows
+    >= 192 keep the exact legacy ``max(128, (rows * 2) // 3)`` value.
+    """
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError("rows must be a positive integer")
+    if not has_valid_tokens or rows < _DP_EP_CP_SHARED_LIVE_GATING_MIN_TOKENS:
+        return {}
+    return {
+        "live_tokens_gating": True,
+        "benchmark_live_tokens": min(rows, max(1, (rows * 2) // 3)),
+    }
 
 
 class PreparedLayer:
@@ -2050,16 +2437,16 @@ class PreparedLayer:
         self.defer_mlp_reduce = False
         self.fused_mhc_runtime = None
         has_live_counts = getattr(metadata, "live_counts", None) is not None
-        mhc_live_base = bool(
-            mode in ("verify", "prefill", "draft")
-            and has_live_counts
-            and tokens >= 192
-            and not self.dp_ep_cp
-            and not self.row_shard_dma
-            and not self.row_shard_roce
-            and not self.pipelined_attn_hc
-            and not self.pipelined_ffn
-            and self.pipelined_attn is None
+        mhc_live_base = _layer_mhc_live_gating_enabled(
+            mode,
+            tokens,
+            has_live_counts=has_live_counts,
+            dp_ep_cp=self.dp_ep_cp,
+            row_shard_dma=self.row_shard_dma,
+            row_shard_roce=self.row_shard_roce,
+            pipelined_attn_hc=self.pipelined_attn_hc,
+            pipelined_ffn=self.pipelined_ffn,
+            pipelined_attn=self.pipelined_attn,
         )
         mhc_live_enabled = bool(mhc_live_base and not self.split_mhc)
         split_mhc_live_enabled = bool(
@@ -2068,7 +2455,7 @@ class PreparedLayer:
         mhc_live_kwargs = (
             {
                 "live_tokens_gating": True,
-                "benchmark_live_tokens": max(128, (tokens * 2) // 3),
+                "benchmark_live_tokens": _layer_benchmark_live_tokens(tokens),
             }
             if mhc_live_enabled
             else {}
@@ -2077,6 +2464,20 @@ class PreparedLayer:
             {"live_tokens_gating": True} if split_mhc_live_enabled else {}
         )
         attn_qkv_encoded = None
+        cp_mhc_live_enabled = bool(
+            self.dp_ep_cp
+            and _dp_ep_cp_mhc_live_gating_enabled(
+                mode, self.shard_tokens, has_live_counts=has_live_counts
+            )
+        )
+        cp_mhc_live_kwargs = (
+            {
+                "live_tokens_gating": True,
+                "benchmark_live_tokens": _dp_ep_cp_mhc_benchmark_live_tokens(self.shard_tokens),
+            }
+            if cp_mhc_live_enabled
+            else {}
+        )
         if self.dp_ep_cp or self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = ((s.mlp_output[:st], s.ffn_hc.residual[:st], s.ffn_hc.post[:st], s.ffn_hc.comb[:st])
@@ -2084,7 +2485,7 @@ class PreparedLayer:
             self.attention_hc = PreparedMHC(
                 attn_incoming, _mhc_weights(weights, "attn", "attn_norm"), s.attention_hc.rows(st),
                 session=session, name=name + ".attn_hc", workspace=workspace,
-                pre_mix=s.pre_mix[:st], pre_out=s.attn_mix[:st], **options)
+                pre_mix=s.pre_mix[:st], pre_out=s.attn_mix[:st], **cp_mhc_live_kwargs, **options)
         elif self.pipelined_attn_hc or self.pipelined_attn == "full":
             attn_incoming = ((s.mlp_output[:h], s.ffn_hc.residual[:h], s.ffn_hc.post[:h], s.ffn_hc.comb[:h])
                              if carry else (source[:h],))
@@ -2234,7 +2635,7 @@ class PreparedLayer:
                 (s.attention.output[:st], s.attention_hc.residual[:st], s.attention_hc.post[:st], s.attention_hc.comb[:st]),
                 _mhc_weights(weights, "ffn", "ffn_norm"), ffn_hc_scratch,
                 session=session, name=name + ".ffn_hc", workspace=workspace,
-                pre_mix=s.attn_mix[:st], pre_out=s.pre_mix[:st], **options)
+                pre_mix=s.attn_mix[:st], pre_out=s.pre_mix[:st], **cp_mhc_live_kwargs, **options)
             attn_plans = self.attention.plans() if hasattr(self.attention, "plans") else ()
             cp_kv_parallel_0 = tuple(p for p in (*attn_plans, getattr(self.attention_hc, "plan", None)) if p is not None)
             cp_kv_parallel_1 = tuple(p for p in (*attn_plans, getattr(self.ffn_hc, "plan", None)) if p is not None)
@@ -2257,9 +2658,21 @@ class PreparedLayer:
             router_logits_buf = s.router_logits[:st]
             router_scratch = s.router.rows(st)
             router_image_mask = None if self.image_mask is None else self.image_mask[:st]
+            router_live_kwargs = (
+                {
+                    "live_tokens_gating": True,
+                    "benchmark_live_tokens": _dp_ep_cp_benchmark_live_tokens(st),
+                }
+                if _dp_ep_cp_router_live_gating_enabled(
+                    mode,
+                    st,
+                    has_live_counts=self.has_valid_tokens,
+                )
+                else {}
+            )
             self.router_projection = UnquantizedProjection(
                 router_norm, weights.experts.router, router_logits_buf,
-                session=session, name=name + ".router")
+                session=session, name=name + ".router", **router_live_kwargs)
             self.router = PreparedRouter(
                 router_logits_buf, router_scratch, session=session, name=name + ".topk",
                 score_func=text["scoring_func"], renormalize=text["norm_topk_prob"],
@@ -2357,7 +2770,9 @@ class PreparedLayer:
                 max_ep_tokens=self.ep_a2a.max_ep_tokens,
                 num_experts=weights.experts.experts.num_experts,
                 top_k=int(router_scratch.ids.shape[1]),
+                mode=mode,
             )
+            tbo_reserve_sms = self.dp_ep_tbo_reserve_sms if self.ep_a2a_alt is not None else 0
             prefill_w4a4_active = bool(
                 prefill_w4a4_mx and (st >= 512 or selected_ep_dispatch_codec == "mxfp4")
             )
@@ -2369,7 +2784,6 @@ class PreparedLayer:
                 if prefill_w4a4_active
                 else {}
             )
-            tbo_reserve_sms = self.dp_ep_tbo_reserve_sms if self.ep_a2a_alt is not None else 0
             ep_bench_density_kwargs = (
                 {
                     "benchmark_ep_world_size": self.ep_a2a.world_size,
@@ -2394,14 +2808,7 @@ class PreparedLayer:
                 **w4a4_kwargs,
             )
             shared_scratch = s.shared.rows(st)
-            shared_live_kwargs = (
-                {
-                    "live_tokens_gating": True,
-                    "benchmark_live_tokens": max(128, (st * 2) // 3),
-                }
-                if (self.has_valid_tokens and st >= 192)
-                else {}
-            )
+            shared_live_kwargs = _dp_ep_cp_shared_live_kwargs(st, self.has_valid_tokens)
             self.shared = PreparedMLP(
                 ffn_hc_scratch.normalized, weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -2411,7 +2818,8 @@ class PreparedLayer:
             self.mlp_reduce = None
             self.post = None if defer_post else PreparedMHCPost(
                 s.mlp_output[:st], ffn_hc_scratch.residual, ffn_hc_scratch.post, ffn_hc_scratch.comb,
-                s.residual[:st], session=session, name=name + ".post")
+                s.residual[:st], session=session, name=name + ".post",
+                live_tokens_gating=cp_mhc_live_enabled)
         elif self.row_shard_dma:
             st = self.shard_tokens
             self.attention_reduce = None
@@ -2947,13 +3355,12 @@ class PreparedLayer:
             router_live_kwargs = (
                 {
                     "live_tokens_gating": True,
-                    "benchmark_live_tokens": max(128, (router_norm.shape[0] * 2) // 3),
+                    "benchmark_live_tokens": _layer_benchmark_live_tokens(router_norm.shape[0]),
                 }
-                if (
-                    mode in ("verify", "prefill", "draft")
-                    and self.has_valid_tokens
-                    and not self.dp_ep_prefill_tbo
-                    and router_norm.shape[0] >= 192
+                if _layer_router_live_gating_enabled(
+                    mode,
+                    router_norm.shape[0],
+                    has_valid_tokens=self.has_valid_tokens,
                 )
                 else {}
             )
@@ -3074,7 +3481,9 @@ class PreparedLayer:
                     max_ep_tokens=self.ep_a2a.max_ep_tokens,
                     num_experts=weights.experts.experts.num_experts,
                     top_k=int(s.router.ids.shape[1]),
+                    mode=mode,
                 )
+                tbo_reserve_sms = self.dp_ep_tbo_reserve_sms if self.ep_a2a_alt is not None else 0
                 w4a4_kwargs = _dp_ep_w4a4_mx_kwargs(
                     mode=mode,
                     tokens=tokens,
@@ -3086,7 +3495,6 @@ class PreparedLayer:
                     dp_ep_verify_w4a4_mx_min_tokens=dp_ep_verify_w4a4_mx_min_tokens,
                     draft_w4a4_mx=draft_w4a4_mx,
                 )
-                tbo_reserve_sms = self.dp_ep_tbo_reserve_sms if self.ep_a2a_alt is not None else 0
                 ep_bench_density_kwargs = (
                     {
                         "benchmark_ep_world_size": self.ep_a2a.world_size,
@@ -3144,7 +3552,7 @@ class PreparedLayer:
             can_slice_shared_prequant = (
                 not self.dp_ep
                 or self.ep_num_strips <= 1
-                or (self.ep_strip_tokens % 128 == 0 and tokens % self.ep_strip_tokens == 0)
+                or self.ep_strip_tokens % 128 == 0
             )
             ffn_shared_encoded = (
                 _split_mhc_shared_encoded(weights, shared_norm, shared_norm.shape[0], session, examples)
@@ -3183,15 +3591,22 @@ class PreparedLayer:
                 self.ffn_hc = PreparedMHC((attn_hc_in, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                     _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
                     pre_mix=s.attn_mix, pre_out=s.pre_mix, **mhc_live_kwargs, **options)
+            use_concurrent_shared = bool(
+                not self.dp_ep
+                and mode in ("decode", "verify", "draft")
+                and s.ffn_hc.normalized.shape[0] <= 128
+                and workspace.overlap
+            )
             shared_live_kwargs = (
                 {
                     "live_tokens_gating": True,
-                    "benchmark_live_tokens": max(128, (shared_norm.shape[0] * 2) // 3),
+                    "benchmark_live_tokens": _layer_benchmark_live_tokens(shared_norm.shape[0]),
                 }
-                if (
-                    mode in ("verify", "prefill", "draft")
-                    and self.has_valid_tokens
-                    and shared_norm.shape[0] >= 192
+                if _layer_shared_live_gating_enabled(
+                    mode,
+                    shared_norm.shape[0],
+                    has_valid_tokens=self.has_valid_tokens,
+                    use_concurrent_shared=use_concurrent_shared,
                 )
                 else {}
             )
@@ -3201,7 +3616,7 @@ class PreparedLayer:
                 swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
                 **shared_encoded_kwargs, **shared_live_kwargs)
             self.concurrent_shared = None
-            if not self.dp_ep and mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
+            if use_concurrent_shared:
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router.plan, self.experts.plan),
                     session=session, workspace=workspace,
@@ -4098,6 +4513,14 @@ class PreparedLayer:
             live_b = (metadata.live_counts[:1] - self.shard_offset_b).clamp(0, s_tok).to(torch.int32)
         else:
             live_a = live_b = None
+
+        def _mhc_live_kwargs(module, live_h):
+            return (
+                {"live_tokens": live_h}
+                if (live_h is not None and getattr(module, "live_tokens_gating", False))
+                else {}
+            )
+
         sh_kw_a = {"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
         sh_kw_b = {"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
         mla_kw = {"shard_inputs": shard_inputs} if shard_inputs is not None else {}
@@ -4106,13 +4529,13 @@ class PreparedLayer:
         cr_kv1 = getattr(self, "cr_kv_gather_1", None)
         if cr_kv0 is not None and cr_kv1 is not None:
             attn_mix_a = torch.empty_like(pre_mix_a)
-            res_a, post_a, comb_a, norm_a_sh = self.attention_hc(*inc_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
+            res_a, post_a, comb_a, norm_a_sh = self.attention_hc(*inc_a, pre_mix=pre_mix_a, pre_out=attn_mix_a, **_mhc_live_kwargs(self.attention_hc, live_a))
             if self.pipelined_attn == "mla_wo":
                 q_a, kv_a_sh, iq_a, iw_a, angles_a = self.attention.run_shard_mla_wo_local(
                     norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
                 p_kv_a = self._start_kv_gather_concurrent(cr_kv0, kv_a_sh, dependencies=(kv_a_sh,))
                 attn_mix_b = torch.empty_like(pre_mix_b)
-                res_b, post_b, comb_b, norm_b_sh = self.attention_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+                res_b, post_b, comb_b, norm_b_sh = self.attention_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b, **_mhc_live_kwargs(self.attention_hc, live_b))
                 q_b, kv_b_sh, iq_b, iw_b, angles_b = self.attention.run_shard_mla_wo_local(
                     norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
                 kv_a_full = self._finish_kv_gather_concurrent(
@@ -4132,7 +4555,8 @@ class PreparedLayer:
                     att_a = steer_attention(att_a, steering, scale_a_sh)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
-                    att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
+                    att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a,
+                    **_mhc_live_kwargs(self.ffn_hc, live_a))
                 kv_b_full = self._finish_kv_gather_concurrent(
                     cr_kv1, p_kv_b, ffn_norm_a_sh, shard_tokens=s_tok, kv_cols=kv_b_sh.shape[1],
                     reverse_ranks=self.cp_zigzag,
@@ -4148,7 +4572,7 @@ class PreparedLayer:
                     norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
                 p_kv_a = self._start_kv_gather_concurrent(cr_kv0, wv_a_sh, dependencies=(wv_a_sh,))
                 attn_mix_b = torch.empty_like(pre_mix_b)
-                res_b, post_b, comb_b, norm_b_sh = self.attention_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+                res_b, post_b, comb_b, norm_b_sh = self.attention_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b, **_mhc_live_kwargs(self.attention_hc, live_b))
                 q_b, wv_b_sh, angles_b = self.attention.run_shard_qkv_q(
                     norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
                 kv_a_full = self._finish_kv_gather_concurrent(
@@ -4163,7 +4587,8 @@ class PreparedLayer:
                     att_a = steer_attention(att_a, steering, scale_a_sh)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
-                    att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
+                    att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a,
+                    **_mhc_live_kwargs(self.ffn_hc, live_a))
                 kv_b_full = self._finish_kv_gather_concurrent(
                     cr_kv1, p_kv_b, ffn_norm_a_sh, shard_tokens=s_tok, kv_cols=wv_b_sh.shape[1],
                     reverse_ranks=self.cp_zigzag,
@@ -4178,10 +4603,11 @@ class PreparedLayer:
                 self.attention.commit(metadata.lengths, records, metadata)
             next_mix_b = torch.empty_like(attn_mix_b)
             res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
-                att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
+                att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b,
+                **_mhc_live_kwargs(self.ffn_hc, live_b))
         else:
             attn_mix_a = torch.empty_like(pre_mix_a)
-            res_a, post_a, comb_a, norm_a_sh = self.attention_hc(*inc_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
+            res_a, post_a, comb_a, norm_a_sh = self.attention_hc(*inc_a, pre_mix=pre_mix_a, pre_out=attn_mix_a, **_mhc_live_kwargs(self.attention_hc, live_a))
             if self.pipelined_attn == "mla_wo":
                 q_a, kv_a_sh, iq_a, iw_a, angles_a = self.attention.run_shard_mla_wo_local(
                     norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
@@ -4209,10 +4635,11 @@ class PreparedLayer:
                 att_a = steer_attention(att_a, steering, scale_a_sh)
             next_mix_a = torch.empty_like(attn_mix_a)
             res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
-                att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
+                att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a,
+                **_mhc_live_kwargs(self.ffn_hc, live_a))
 
             attn_mix_b = torch.empty_like(pre_mix_b)
-            res_b, post_b, comb_b, norm_b_sh = self.attention_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+            res_b, post_b, comb_b, norm_b_sh = self.attention_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b, **_mhc_live_kwargs(self.attention_hc, live_b))
             if self.pipelined_attn == "mla_wo":
                 q_b, kv_b_sh, iq_b, iw_b, angles_b = self.attention.run_shard_mla_wo_local(
                     norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
@@ -4239,10 +4666,16 @@ class PreparedLayer:
                 self.attention.commit(metadata.lengths, records, metadata)
             next_mix_b = torch.empty_like(attn_mix_b)
             res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
-                att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
+                att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b,
+                **_mhc_live_kwargs(self.ffn_hc, live_b))
 
         def _route_half(norm_h, mask_h, live_h):
-            logits_h = self.router_projection(norm_h)
+            router_proj_live_kwargs = (
+                {"live_tokens": live_h}
+                if (live_h is not None and getattr(self.router_projection, "live_tokens_gating", False))
+                else {}
+            )
+            logits_h = self.router_projection(norm_h, **router_proj_live_kwargs)
             router_kw = {"image_mask": mask_h} if self.has_image_mask else {}
             if live_h is not None:
                 router_kw["num_valid_tokens"] = live_h
@@ -4272,16 +4705,20 @@ class PreparedLayer:
             if getattr(ch0, "supports_async_combine", False) and getattr(ch1, "supports_async_combine", False):
                 ch0_tok = (ch0._token,) if hasattr(ch0, "_token") else ()
                 ch1_tok = (ch1._token,) if hasattr(ch1, "_token") else ()
+                defer_shared_b = bool(getattr(ch1, "supports_deferred_combine_addend", False))
                 p1 = ch1.start_dispatch(
                     ffn_norm_b_sh, ids_b, w_b, live_local=live_b, dependencies=ch0_tok
                 )
-                # Half-B shared MLP depends only on half-B normalized inputs; running it
-                # ahead of ch0.finish_dispatch hides main-stream MLP work behind both
-                # in-flight dispatches without altering either channel's token ordering.
-                shared_b = _run_shared_half(ffn_norm_b_sh, scale_b_sh, live_b)
-                ep_vals_a, ep_scales_a, ep_ids_a, ep_weights_a = ch0.finish_dispatch(
-                    p0, dependencies=(shared_a, shared_b, *ch1_tok)
-                )
+                if not defer_shared_b:
+                    # Legacy channel without deferred finish_combine addend runs half-B shared MLP early.
+                    shared_b = _run_shared_half(ffn_norm_b_sh, scale_b_sh, live_b)
+                    ep_vals_a, ep_scales_a, ep_ids_a, ep_weights_a = ch0.finish_dispatch(
+                        p0, dependencies=(shared_a, shared_b, *ch1_tok)
+                    )
+                else:
+                    ep_vals_a, ep_scales_a, ep_ids_a, ep_weights_a = ch0.finish_dispatch(
+                        p0, dependencies=(shared_a, *ch1_tok)
+                    )
                 ep_live_a = getattr(ch0, "ep_valid_tokens", None) if ep_scales_a is not None else None
                 live_kw_a = {"live_tokens": ep_live_a} if ep_live_a is not None else {}
                 ep_out_a = self.experts(ep_vals_a, ep_ids_a, ep_weights_a, a_scales=ep_scales_a, **live_kw_a)
@@ -4289,16 +4726,35 @@ class PreparedLayer:
                     ep_out_a, addend=shared_a, live_local=live_a, dependencies=ch1_tok
                 )
                 ep_vals_b, ep_scales_b, ep_ids_b, ep_weights_b = ch1.finish_dispatch(
-                    p1, dependencies=(shared_b, *ch0_tok)
+                    p1,
+                    dependencies=(ch0_tok if defer_shared_b else (shared_b, *ch0_tok)),
                 )
                 ep_live_b = getattr(ch1, "ep_valid_tokens", None) if ep_scales_b is not None else None
                 live_kw_b = {"live_tokens": ep_live_b} if ep_live_b is not None else {}
                 ep_out_b = self.experts(ep_vals_b, ep_ids_b, ep_weights_b, a_scales=ep_scales_b, **live_kw_b)
-                comb_p1 = ch1.start_combine(
-                    ep_out_b, addend=shared_b, live_local=live_b, dependencies=ch0_tok
-                )
-                mlp_a = ch0.finish_combine(comb_p0, dependencies=ch1_tok)
-                mlp_b = ch1.finish_combine(comb_p1, dependencies=(mlp_a,))
+                if defer_shared_b:
+                    # Half-B shared MLP overlaps with ch1's async combine push rather than delaying
+                    # ch0.finish_dispatch or sitting idle while ch1 combine runs unoverlapped.
+                    comb_p1 = ch1.start_combine(
+                        ep_out_b, live_local=live_b, dependencies=ch0_tok
+                    )
+                    tensor_cls = getattr(torch, "Tensor", None)
+                    if (
+                        tensor_cls is not None
+                        and isinstance(comb_p1, tuple)
+                        and len(comb_p1) >= 4
+                        and isinstance(comb_p1[3], tensor_cls)
+                    ):
+                        order_barrier(ffn_norm_b_sh, [comb_p1[3]])
+                    shared_b = _run_shared_half(ffn_norm_b_sh, scale_b_sh, live_b)
+                    mlp_a = ch0.finish_combine(comb_p0, dependencies=(shared_b, *ch1_tok))
+                    mlp_b = ch1.finish_combine(comb_p1, addend=shared_b, dependencies=(mlp_a,))
+                else:
+                    comb_p1 = ch1.start_combine(
+                        ep_out_b, addend=shared_b, live_local=live_b, dependencies=ch0_tok
+                    )
+                    mlp_a = ch0.finish_combine(comb_p0, dependencies=ch1_tok)
+                    mlp_b = ch1.finish_combine(comb_p1, dependencies=(mlp_a,))
             else:
                 ep_vals_a, ep_scales_a, ep_ids_a, ep_weights_a = ch0.finish_dispatch(
                     p0, dependencies=(shared_a, ids_b, w_b)
@@ -4332,8 +4788,8 @@ class PreparedLayer:
             )
 
         if self.post is not None:
-            out_a = self.post(mlp_a, res_a, post_a, comb_a)
-            out_b = self.post(mlp_b, res_b, post_b, comb_b)
+            out_a = self.post(mlp_a, res_a, post_a, comb_a, **_mhc_live_kwargs(self.post, live_a))
+            out_b = self.post(mlp_b, res_b, post_b, comb_b, **_mhc_live_kwargs(self.post, live_b))
             incoming = (out_a, out_b)
         else:
             incoming = (mlp_a, res_a, post_a, comb_a, mlp_b, res_b, post_b, comb_b)
@@ -5024,6 +5480,23 @@ class PreparedLayer:
     ):
         """Run EP-MoE + Shared MLP across 1 strip or sequential strips."""
         num_strips = getattr(self, "ep_num_strips", 1)
+        # Disabled on single-strip and sequential-strip DP-EP decode/verify
+        # Wide-decode profiling finding: splitting `shared.forward_down` across
+        # `ep_a2a.start_combine()` / `finish_combine()` triggers two compounding
+        # wide-decode regressions on 4x RTX PRO 6000 Blackwell (325 W/card):
+        # 1. `start_combine()` calls `_materialize_async_input(ep_out)` ->
+        #    `torch.ops.flare.snapshot`, emitting `triton_poi_fused_snapshot_8`
+        #    (`bf16[8192, 5120]` = 80 MiB x 40 layers = 6.4 GiB/step serial DRAM
+        #    copy = +2.14 ms/step at C=32, +2.36 ms/step at C=64).
+        # 2. `EpCombinePushLaunch` occupies all 188 SMs, so concurrent side-stream
+        #    `shared.forward_down` causes 2.0-4.8x SM contention (+1.0-1.2 ms/step
+        #    across DenseGemm, mxfp8FusedAct, and shadow route probe).
+        # Running full `self.shared(normalized)` behind `start_dispatch ->
+        # finish_dispatch` followed by blocking `self.ep_a2a.combine()` incurs
+        # zero `flare.snapshot` copies and zero combine-stage SM contention.
+        # (`PreparedEpAllToAll.finish_combine(addend=...)` remains active for
+        # two-channel TBO prefill `defer_shared_b`.)
+        overlap_shared_down = False
         if num_strips <= 1:
             dispatch_prequant_kwargs = (
                 {"prequant_values": ep_prequant[0], "prequant_scales": ep_prequant[1]}
@@ -5038,14 +5511,32 @@ class PreparedLayer:
                 dependencies=dependencies,
                 **dispatch_prequant_kwargs,
             )
-            shared_kwargs = (
+            shared_live_kwargs = (
                 {"live_tokens": live_local}
                 if (live_local is not None and getattr(self.shared, "accepts_live_tokens", False))
                 else {}
             )
+            shared_up_kwargs = dict(shared_live_kwargs)
             if shared_encoded_bases is not None:
-                shared_kwargs["encoded_bases"] = shared_encoded_bases
-            shared = self.shared(normalized, **shared_kwargs)
+                shared_up_kwargs["encoded_bases"] = shared_encoded_bases
+            if overlap_shared_down:
+                shared_mid = self.shared.forward_up(normalized, **shared_up_kwargs)
+                ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
+                    ep_pending, dependencies=(shared_mid,)
+                )
+                ep_live = getattr(self.ep_a2a, "ep_valid_tokens", None) if ep_scales is not None else None
+                live_kwargs = {"live_tokens": ep_live} if ep_live is not None else {}
+                ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales, **live_kwargs)
+                comb_pending = self.ep_a2a.start_combine(ep_out, live_local=live_local)
+                if comb_pending[3] is not None:
+                    order_barrier(shared_mid, [comb_pending[3]])
+                shared = self.shared.forward_down(shared_mid, **shared_live_kwargs)
+                if steering is not None:
+                    shared = steer_shared_expert(shared, steering, token_scale)
+                return self.ep_a2a.finish_combine(
+                    comb_pending, addend=shared, dependencies=(shared,)
+                )
+            shared = self.shared(normalized, **shared_up_kwargs)
             if steering is not None:
                 shared = steer_shared_expert(shared, steering, token_scale)
             ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
@@ -5069,8 +5560,6 @@ class PreparedLayer:
             weights_s = route_weights[start:end]
             scale_s = None if steering is None else token_scale[start:end]
             if strip_len < s_tok:
-                if shared_encoded_bases is not None:
-                    raise RuntimeError("prequantized DP-EP strip slice requires full unpadded strips")
                 pad_rows = s_tok - strip_len
                 norm_s = torch.nn.functional.pad(norm_s, (0, 0, 0, pad_rows))
                 ids_s = torch.nn.functional.pad(ids_s, (0, 0, 0, pad_rows), value=-1)
@@ -5092,8 +5581,8 @@ class PreparedLayer:
             # dependencies enforces TorchInductor graph ordering and is intentionally unread in eager custom ops.
             deps = tuple(dependencies) if prev_out is None else (prev_out,)
             dispatch_prequant_kwargs = (
-                {"prequant_values": ep_prequant[0][start:end], "prequant_scales": ep_prequant[1][start:end]}
-                if (ep_prequant is not None and strip_len == s_tok)
+                self._slice_dp_ep_prequant_kwargs(ep_prequant, start, strip_len, s_tok)
+                if ep_prequant is not None
                 else {}
             )
             ep_pending = self.ep_a2a.start_dispatch(
@@ -5104,23 +5593,44 @@ class PreparedLayer:
                 dependencies=deps,
                 **dispatch_prequant_kwargs,
             )
-            shared_kwargs = (
+            shared_live_kwargs = (
                 {"live_tokens": live_s}
                 if (live_s is not None and getattr(self.shared, "accepts_live_tokens", False))
                 else {}
             )
+            shared_up_kwargs = dict(shared_live_kwargs)
             if shared_encoded_bases is not None:
-                shared_kwargs["encoded_bases"] = _slice_encoded_bases(shared_encoded_bases, start, end)
-            shared_s = self.shared(norm_s, **shared_kwargs)
-            if steering is not None:
-                shared_s = steer_shared_expert(shared_s, steering, scale_s)
-            ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
-                ep_pending, dependencies=(shared_s,)
-            )
-            ep_live = getattr(self.ep_a2a, "ep_valid_tokens", None) if ep_scales is not None else None
-            live_kwargs = {"live_tokens": ep_live} if ep_live is not None else {}
-            ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales, **live_kwargs)
-            prev_out = self.ep_a2a.combine(ep_out, addend=shared_s, live_local=live_s)
+                shared_up_kwargs["encoded_bases"] = _slice_dp_ep_shared_encoded_bases(
+                    shared_encoded_bases, start, strip_len, s_tok
+                )
+            if overlap_shared_down:
+                shared_mid = self.shared.forward_up(norm_s, **shared_up_kwargs)
+                ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
+                    ep_pending, dependencies=(shared_mid,)
+                )
+                ep_live = getattr(self.ep_a2a, "ep_valid_tokens", None) if ep_scales is not None else None
+                live_kwargs = {"live_tokens": ep_live} if ep_live is not None else {}
+                ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales, **live_kwargs)
+                comb_pending = self.ep_a2a.start_combine(ep_out, live_local=live_s)
+                if comb_pending[3] is not None:
+                    order_barrier(shared_mid, [comb_pending[3]])
+                shared_s = self.shared.forward_down(shared_mid, **shared_live_kwargs)
+                if steering is not None:
+                    shared_s = steer_shared_expert(shared_s, steering, scale_s)
+                prev_out = self.ep_a2a.finish_combine(
+                    comb_pending, addend=shared_s, dependencies=(shared_s,)
+                )
+            else:
+                shared_s = self.shared(norm_s, **shared_up_kwargs)
+                if steering is not None:
+                    shared_s = steer_shared_expert(shared_s, steering, scale_s)
+                ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
+                    ep_pending, dependencies=(shared_s,)
+                )
+                ep_live = getattr(self.ep_a2a, "ep_valid_tokens", None) if ep_scales is not None else None
+                live_kwargs = {"live_tokens": ep_live} if ep_live is not None else {}
+                ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales, **live_kwargs)
+                prev_out = self.ep_a2a.combine(ep_out, addend=shared_s, live_local=live_s)
             outputs.append(prev_out[:strip_len] if strip_len < s_tok else prev_out)
         return torch.cat(outputs, dim=0)
 
@@ -5166,6 +5676,65 @@ class PreparedLayer:
             live_s = None if live_local is None else (live_local - start).clamp(0, s_tok).to(torch.int32)
         return norm_s, mask_s, scale_s, live_s, strip_len
 
+    def _slice_dp_ep_prequant_kwargs(
+        self,
+        ep_prequant,
+        start: int,
+        strip_len: int,
+        strip_tokens: int,
+    ) -> dict:
+        """Return contiguous MXFP8 prequant slices for one DP-EP strip, padding a partial tail.
+
+        Handles arbitrary ``ndim >= 1`` (padding dim 0 cleanly via dynamic pad specs) and
+        performs ``uint8`` view round-trips around ``F.pad`` when inputs carry FP8/UE8M0
+        dtypes (``float8_e4m3fn`` / ``float8_e8m0fnu``) so TorchInductor + CUDA graph
+        capture stay safe (matching ``_pad_tail_encoded_bases``: zero FP8 values ``0``
+        and neutral UE8M0 unit scales ``127``).
+        """
+        if ep_prequant is None or strip_len <= 0:
+            return {}
+        vals_all, scales_all = ep_prequant
+        end = start + strip_len
+        if start < 0 or end > vals_all.shape[0] or end > scales_all.shape[0]:
+            raise ValueError(
+                f"DP-EP prequant slice [{start}, {end}) exceeds tensor rows "
+                f"(vals={vals_all.shape[0]}, scales={scales_all.shape[0]})"
+            )
+        vals = vals_all[start:end]
+        scales = scales_all[start:end]
+        if strip_len < strip_tokens:
+            pad_rows = strip_tokens - strip_len
+
+            def _pad_dim0_safe(tensor, fill_byte: int):
+                if tensor.ndim < 1:
+                    raise ValueError(f"DP-EP prequant tensor must have ndim >= 1, got {tensor.ndim}")
+                pad_spec = (0, 0) * (tensor.ndim - 1) + (0, pad_rows)
+                uint8_dtype = getattr(torch, "uint8", None)
+                orig_dtype = getattr(tensor, "dtype", None)
+                if (
+                    uint8_dtype is not None
+                    and orig_dtype is not None
+                    and orig_dtype != uint8_dtype
+                    and hasattr(tensor, "view")
+                ):
+                    return torch.nn.functional.pad(
+                        tensor.view(uint8_dtype), pad_spec, value=fill_byte
+                    ).view(orig_dtype)
+                return torch.nn.functional.pad(tensor, pad_spec, value=fill_byte)
+
+            vals = _pad_dim0_safe(vals, 0)
+            scales = _pad_dim0_safe(scales, 127)
+            snapshot = getattr(
+                getattr(getattr(torch, "ops", None), "flare", None), "snapshot", None
+            )
+            if snapshot is not None:
+                vals = snapshot(vals)
+                scales = snapshot(scales)
+        return {
+            "prequant_values": vals,
+            "prequant_scales": scales,
+        }
+
     def _run_dp_ep_ffn_tbo_dual_channel(
         self,
         normalized,
@@ -5188,8 +5757,10 @@ class PreparedLayer:
         and SM reservation on ``self.experts`` overlap:
         - ``dispatch_start(0)`` (aux) with ``route(1)`` (main),
         - ``dispatch_start(1)`` (aux) with ``shared(0) + dispatch_wait(0) + experts(0)`` (main),
-        - ``combine_start(0)`` (aux) with ``shared(1) + dispatch_wait(1) + experts(1)`` (main),
-        - ``combine_start(1)`` (aux) with ``combine_wait(0)`` (main).
+        - ``combine_start(0)`` (aux) with ``dispatch_wait(1) + experts(1)`` (main),
+        - ``combine_start(1)`` (aux) with ``shared(1) + combine_wait(0)`` (main) when ``ch1``
+          supports deferred combine addends (falling back to running ``shared(1)`` before
+          ``dispatch_wait(1)`` otherwise).
         """
         ch0 = self.ep_a2a
         ch1 = ep_a2a_alt
@@ -5199,7 +5770,12 @@ class PreparedLayer:
         s_tok = self.ep_strip_tokens
 
         def _route_strip(norm_s, mask_s, live_s):
-            logits_s = self.router_projection(norm_s)
+            router_proj_kwargs = (
+                {"live_tokens": live_s}
+                if (live_s is not None and getattr(self.router_projection, "live_tokens_gating", False))
+                else {}
+            )
+            logits_s = self.router_projection(norm_s, **router_proj_kwargs)
             router_kwargs = (
                 {"num_valid_tokens": live_s}
                 if (live_local is not None and live_s is not None)
@@ -5214,10 +5790,8 @@ class PreparedLayer:
                 else {}
             )
             if shared_encoded_bases is not None:
-                if strip_len < s_tok:
-                    raise RuntimeError("prequantized DP-EP strip slice requires full unpadded strips")
-                shared_kwargs["encoded_bases"] = _slice_encoded_bases(
-                    shared_encoded_bases, strip_idx * s_tok, (strip_idx + 1) * s_tok
+                shared_kwargs["encoded_bases"] = _slice_dp_ep_shared_encoded_bases(
+                    shared_encoded_bases, strip_idx * s_tok, strip_len, s_tok
                 )
             shared_s = self.shared(norm_s, **shared_kwargs)
             if steering is not None:
@@ -5225,14 +5799,11 @@ class PreparedLayer:
             return shared_s
 
         def _strip_ep_prequant_kwargs(strip_idx: int, strip_len: int) -> dict:
-            if ep_prequant is None or strip_len < s_tok:
+            if ep_prequant is None:
                 return {}
-            start = strip_idx * s_tok
-            end = start + strip_len
-            return {
-                "prequant_values": ep_prequant[0][start:end],
-                "prequant_scales": ep_prequant[1][start:end],
-            }
+            return self._slice_dp_ep_prequant_kwargs(
+                ep_prequant, strip_idx * s_tok, strip_len, s_tok
+            )
 
         outputs = []
         prev_out = None
@@ -5297,18 +5868,45 @@ class PreparedLayer:
             comb_pending_0 = ch0.start_combine(
                 ep_out_0, addend=shared_0, live_local=live_0, dependencies=ch1_tok
             )
-            shared_1 = _run_shared(norm_1, scale_1, live_1, idx + 1, len_1)
-            ep_vals_1, ep_scales_1, ep_ids_1, ep_weights_1 = ch1.finish_dispatch(
-                ep_pending_1, dependencies=(shared_1, *ch0_tok)
-            )
+            defer_shared_1 = bool(getattr(ch1, "supports_deferred_combine_addend", False))
+            if not defer_shared_1:
+                shared_1 = _run_shared(norm_1, scale_1, live_1, idx + 1, len_1)
+                ep_vals_1, ep_scales_1, ep_ids_1, ep_weights_1 = ch1.finish_dispatch(
+                    ep_pending_1, dependencies=(shared_1, *ch0_tok)
+                )
+            else:
+                ep_vals_1, ep_scales_1, ep_ids_1, ep_weights_1 = ch1.finish_dispatch(
+                    ep_pending_1, dependencies=ch0_tok
+                )
             ep_live_1 = getattr(ch1, "ep_valid_tokens", None) if ep_scales_1 is not None else None
             live_kwargs_1 = {"live_tokens": ep_live_1} if ep_live_1 is not None else {}
             ep_out_1 = self.experts(ep_vals_1, ep_ids_1, ep_weights_1, a_scales=ep_scales_1, **live_kwargs_1)
-            comb_pending_1 = ch1.start_combine(
-                ep_out_1, addend=shared_1, live_local=live_1, dependencies=ch0_tok
-            )
-            out_0 = ch0.finish_combine(comb_pending_0, dependencies=ch1_tok)
-            out_1 = ch1.finish_combine(comb_pending_1, dependencies=(out_0,))
+            if defer_shared_1:
+                # Overlap strip-1 shared MLP directly with ch1's async combine push rather than
+                # exposing ch1 combine with zero main-stream compute after experts(1).
+                comb_pending_1 = ch1.start_combine(
+                    ep_out_1, live_local=live_1, dependencies=ch0_tok
+                )
+                tensor_cls = getattr(torch, "Tensor", None)
+                if (
+                    tensor_cls is not None
+                    and isinstance(comb_pending_1, tuple)
+                    and len(comb_pending_1) >= 4
+                    and isinstance(comb_pending_1[3], tensor_cls)
+                ):
+                    order_barrier(norm_1, [comb_pending_1[3]])
+                    if shared_encoded_bases is not None:
+                        order_barrier(shared_encoded_bases[0], [comb_pending_1[3]])
+                        order_barrier(shared_encoded_bases[2], [comb_pending_1[3]])
+                shared_1 = _run_shared(norm_1, scale_1, live_1, idx + 1, len_1)
+                out_0 = ch0.finish_combine(comb_pending_0, dependencies=(shared_1, *ch1_tok))
+                out_1 = ch1.finish_combine(comb_pending_1, addend=shared_1, dependencies=(out_0,))
+            else:
+                comb_pending_1 = ch1.start_combine(
+                    ep_out_1, addend=shared_1, live_local=live_1, dependencies=ch0_tok
+                )
+                out_0 = ch0.finish_combine(comb_pending_0, dependencies=ch1_tok)
+                out_1 = ch1.finish_combine(comb_pending_1, dependencies=(out_0,))
             outputs.append(out_0[:len_0] if len_0 < s_tok else out_0)
             outputs.append(out_1[:len_1] if len_1 < s_tok else out_1)
             prev_out = out_1
@@ -5358,7 +5956,12 @@ class PreparedLayer:
         s_tok = self.ep_strip_tokens
 
         def _route_strip(norm_s, mask_s, live_s):
-            logits_s = self.router_projection(norm_s)
+            router_proj_kwargs = (
+                {"live_tokens": live_s}
+                if (live_s is not None and getattr(self.router_projection, "live_tokens_gating", False))
+                else {}
+            )
+            logits_s = self.router_projection(norm_s, **router_proj_kwargs)
             # Only pass num_valid_tokens when the router was prepared with dynamic
             # valid-token masking (`live_local is not None`). For padded tail strips
             # without dynamic `live_local`, `ep_tail_live` masks padded rows inside
@@ -5380,11 +5983,8 @@ class PreparedLayer:
         for idx in range(num_strips):
             deps = tuple(dependencies) if prev_out is None else (prev_out,)
             dispatch_prequant_kwargs = (
-                {
-                    "prequant_values": ep_prequant[0][idx * s_tok : idx * s_tok + strip_len],
-                    "prequant_scales": ep_prequant[1][idx * s_tok : idx * s_tok + strip_len],
-                }
-                if (ep_prequant is not None and strip_len == s_tok)
+                self._slice_dp_ep_prequant_kwargs(ep_prequant, idx * s_tok, strip_len, s_tok)
+                if ep_prequant is not None
                 else {}
             )
             ep_pending = self.ep_a2a.start_dispatch(
@@ -5401,10 +6001,8 @@ class PreparedLayer:
                 else {}
             )
             if shared_encoded_bases is not None:
-                if strip_len < s_tok:
-                    raise RuntimeError("prequantized DP-EP strip slice requires full unpadded strips")
-                shared_kwargs["encoded_bases"] = _slice_encoded_bases(
-                    shared_encoded_bases, idx * s_tok, (idx + 1) * s_tok
+                shared_kwargs["encoded_bases"] = _slice_dp_ep_shared_encoded_bases(
+                    shared_encoded_bases, idx * s_tok, strip_len, s_tok
                 )
             shared_s = self.shared(norm_s, **shared_kwargs)
             if steering is not None:
@@ -5507,6 +6105,7 @@ class PreparedEpHelperLayer:
             max_ep_tokens=self.ep_a2a.max_ep_tokens,
             num_experts=weights.experts.experts.num_experts,
             top_k=self.top_k,
+            mode="prefill",
         )
         ep_bench_density_kwargs = (
             {
@@ -5560,10 +6159,113 @@ def _engram_consumer_inputs(state, use_gather, incoming):
     return projected.view(incoming[0].shape[0], 25600), None
 
 
+#: Multi-row verify vocabulary heads gate where b12x exposes sub-capacity compute
+#: tiles: 1-row TC-GEMV / 16-row prefill tiles in (8, 32], multi-tile prefill above
+#: 128, or chunked heads >= 128 where trailing empty chunks skip the projection.
+_TARGET_HEAD_LIVE_GATING_MIN_ROWS = 8
+_TARGET_HEAD_LIVE_GATING_SMALL_MAX_ROWS = 32
+_TARGET_HEAD_LIVE_GATING_LARGE_MIN_ROWS = 128
+
+
+def _target_head_live_gating_enabled(
+    mode: str | None,
+    head_rows: int,
+    *,
+    is_bf16_tensor_head: bool,
+    has_live_counts: bool,
+    compact_head: bool = True,
+    chunked: bool = False,
+) -> bool:
+    """Return whether a target vocabulary head enables device live-row gating.
+
+    BF16 tensor vocabulary heads with ``live_counts`` gate inactive rows in ``verify``
+    mode (compact ``live_counts[:1]`` and dense ``live_counts[1:2] * width`` layouts)
+    and compact ``prefill`` mode when the row capacity exposes sub-capacity compute
+    tiles (monolithic ``9..32`` or ``> 128``, and chunked ``>= 128``). Single-M-tile
+    monolithic capacities ``33..128`` stay ungated because ``b12x`` ``bf16_gemv`` uses
+    a single ``tile_m=64``/``128`` tile there and cannot skip compute tiles.
+    """
+    if isinstance(head_rows, bool) or not isinstance(head_rows, int):
+        raise ValueError("head_rows must be an integer")
+    rows_eligible = (
+        head_rows >= _TARGET_HEAD_LIVE_GATING_LARGE_MIN_ROWS
+        if chunked
+        else (
+            _TARGET_HEAD_LIVE_GATING_MIN_ROWS < head_rows <= _TARGET_HEAD_LIVE_GATING_SMALL_MAX_ROWS
+            or head_rows > _TARGET_HEAD_LIVE_GATING_LARGE_MIN_ROWS
+        )
+    )
+    if not (is_bf16_tensor_head and has_live_counts and rows_eligible):
+        return False
+    if mode == "verify":
+        return True
+    return bool(mode == "prefill" and compact_head)
+
+
+def _target_head_benchmark_live_rows(head_rows: int) -> int:
+    """Return the partial-fill live-row representative for vocabulary-head tuning.
+
+    Uses ``(head_rows * 2) // 3`` clamped to ``[1, head_rows]`` so every bucket
+    above one row benchmarks partial fill rather than saturating to 100% capacity
+    at or below 128 rows, while keeping ``head_rows >= 192`` equal to
+    ``max(128, (head_rows * 2) // 3)``.
+    """
+    if isinstance(head_rows, bool) or not isinstance(head_rows, int) or head_rows < 1:
+        raise ValueError("head_rows must be a positive integer")
+    return min(head_rows, max(1, (head_rows * 2) // 3))
+
+
+def _effective_head_live_gating(head, requested: bool) -> bool:
+    """Confirm the constructed vocabulary head projection actually supports live-token gating.
+
+    On SM103 dense paths (`UnquantizedProjection.dense=True`), `projection.live_tokens_gating`
+    stays False and `__call__` ignores `live_tokens`. Syncing `PreparedDecoder.head_live_tokens_gating`
+    to the actual projection capability ensures downstream consumers (such as compact-chunk
+    `zero_tail=not head_live_gating`) only assume live-token skipping when active.
+    """
+    if not requested:
+        return False
+    proj = getattr(head, "projection", None)
+    if proj is None:
+        return True
+    inner = getattr(proj, "projection", None)
+    if inner is not None and hasattr(inner, "live_tokens_gating"):
+        return bool(inner.live_tokens_gating)
+    if hasattr(proj, "live_tokens_gating"):
+        return bool(proj.live_tokens_gating)
+    return True
+
+
+_COMPACT_VERIFY_STAGING_MIN_SAVINGS_BYTES = 12 << 20
+
+
+def _should_use_compact_verify_staging(
+    *,
+    num_layers: int,
+    batch: int,
+    max_query_tokens: int,
+    window_tokens: int = 128,
+    record_bytes: int = 528,
+) -> bool:
+    """Select compact per-layer verify staging only when full staging saves >12 MiB.
+
+    Small-batch verification graphs (for example C=1..C=4 where full per-layer
+    staging occupies 2.7..10.8 MiB inside the shared CUDA graph pool) write
+    directly into ``staging[index]`` and avoid 40 serial per-layer DtoD
+    ``copy_`` graph nodes per verification step.
+    """
+    if max_query_tokens > window_tokens:
+        return False
+    if num_layers <= 0 or batch <= 0:
+        return False
+    return num_layers * batch * window_tokens * record_bytes > _COMPACT_VERIFY_STAGING_MIN_SAVINGS_BYTES
+
+
 class PreparedDecoder:
     supports_local_compact_logits = True
     supports_chunked_head = True
     supports_compact_chunked_head = True
+    supports_deferred_head = True
 
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace,
@@ -5766,7 +6468,8 @@ class PreparedDecoder:
             self.output_scratch = scratch
         else:
             self.output_scratch = _suffix_output_scratch(
-                examples, self.packing.capacity, output_world, scratch.embedding.device
+                examples, self.packing.capacity, output_world, scratch.embedding.device,
+                dp_ep=self.dp_ep,
             )
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
             suffix_runtime = None
@@ -5835,7 +6538,11 @@ class PreparedDecoder:
         self._compact_verify_staging = False
         verify_layer_staging = None
         if mode == "verify":
-            self._compact_verify_staging = metadata.max_query_tokens <= 128
+            self._compact_verify_staging = _should_use_compact_verify_staging(
+                num_layers=len(weights.layers),
+                batch=metadata.state_rows.numel(),
+                max_query_tokens=metadata.max_query_tokens,
+            )
             if self._compact_verify_staging:
                 # Verify layers execute sequentially on the main stream (can_overlap is prefill-only),
                 # so all layers safely reuse one per-layer full-window staging buffer while keeping
@@ -6420,6 +7127,17 @@ class PreparedDecoder:
             and not self.engram_overlaps
             and not self.ffn_engram_overlaps
         )
+        self._needs_initial_selection = _needs_initial_selection(
+            self.layers, self.index_capture_layers, stop_at_boundary=True
+        )
+        self._boundary_needs_selection = {
+            i: _needs_initial_selection(
+                self.layers[i:],
+                {layer_idx - i for layer_idx in self.index_capture_layers if layer_idx >= i},
+            )
+            for i, layer in enumerate(self.layers)
+            if getattr(layer, "boundary", None) is not None
+        }
         register_finalizer(session, self.release_outputs)
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
@@ -6437,16 +7155,20 @@ class PreparedDecoder:
         )
         head_rows = token_rows if self.compact_head else samples_rows
         self.head_hidden = scratch.hidden[:head_rows]
-        self.head_live_tokens_gating = bool(
-            getattr(self, "mode", None) in ("verify", "prefill")
-            and head_rows > 128
-            and isinstance(weights.head, torch.Tensor)
-            and getattr(self.output_metadata, "live_counts", None) is not None
+        head_mode = getattr(self, "mode", None)
+        is_bf16_tensor_head = isinstance(weights.head, torch.Tensor)
+        has_live_counts = getattr(self.output_metadata, "live_counts", None) is not None
+        self.head_live_tokens_gating = _target_head_live_gating_enabled(
+            head_mode,
+            head_rows,
+            is_bf16_tensor_head=is_bf16_tensor_head,
+            has_live_counts=has_live_counts,
+            compact_head=self.compact_head,
         )
         head_live_kwargs = (
             {
                 "live_tokens_gating": True,
-                "benchmark_live_tokens": max(128, (head_rows * 2) // 3),
+                "benchmark_live_tokens": _target_head_benchmark_live_rows(head_rows),
             }
             if self.head_live_tokens_gating
             else {}
@@ -6460,16 +7182,20 @@ class PreparedDecoder:
                 and not vocabulary_parallel
                 and (dp_ep or (vocabulary_runtime is None and weights.shard.world_size == 1))
                 and head_rows > compact_chunk_rows
-                and isinstance(weights.head, torch.Tensor)
+                and is_bf16_tensor_head
             ):
-                self.head_live_tokens_gating = bool(
-                    getattr(self, "mode", None) in ("verify", "prefill")
-                    and getattr(self.output_metadata, "live_counts", None) is not None
+                self.head_live_tokens_gating = _target_head_live_gating_enabled(
+                    head_mode,
+                    compact_chunk_rows,
+                    is_bf16_tensor_head=is_bf16_tensor_head,
+                    has_live_counts=has_live_counts,
+                    compact_head=True,
+                    chunked=True,
                 )
                 compact_chunk_live_kwargs = (
                     {
                         "live_tokens_gating": True,
-                        "benchmark_live_tokens": min(compact_chunk_rows, max(128, (compact_chunk_rows * 2) // 3)),
+                        "benchmark_live_tokens": _target_head_benchmark_live_rows(compact_chunk_rows),
                     }
                     if self.head_live_tokens_gating
                     else {}
@@ -6481,6 +7207,7 @@ class PreparedDecoder:
                     local_slice, runtime=None, coordinator=coordinator,
                     session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace,
                     **compact_chunk_live_kwargs)
+                self.head_live_tokens_gating = _effective_head_live_gating(self.head, self.head_live_tokens_gating)
                 self.local_logits = local_slice
                 self.head.functional(session=session, dynamic_indices=False)
                 return
@@ -6489,6 +7216,7 @@ class PreparedDecoder:
                 local_slice, runtime=None if dp_ep else vocabulary_runtime, coordinator=coordinator,
                 session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace,
                 **head_live_kwargs)
+            self.head_live_tokens_gating = _effective_head_live_gating(self.head, self.head_live_tokens_gating)
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
@@ -6501,16 +7229,20 @@ class PreparedDecoder:
             and (dp_ep or (vocabulary_runtime is None and weights.shard.world_size == 1))
             and head_rows > chunk_rows
             and head_rows % chunk_rows == 0
-            and isinstance(weights.head, torch.Tensor)
+            and is_bf16_tensor_head
         ):
-            self.head_live_tokens_gating = bool(
-                getattr(self, "mode", None) in ("verify", "prefill")
-                and getattr(self.output_metadata, "live_counts", None) is not None
+            self.head_live_tokens_gating = _target_head_live_gating_enabled(
+                head_mode,
+                chunk_rows,
+                is_bf16_tensor_head=is_bf16_tensor_head,
+                has_live_counts=has_live_counts,
+                compact_head=False,
+                chunked=True,
             )
             chunk_live_kwargs = (
                 {
                     "live_tokens_gating": True,
-                    "benchmark_live_tokens": min(chunk_rows, max(128, (chunk_rows * 2) // 3)),
+                    "benchmark_live_tokens": _target_head_benchmark_live_rows(chunk_rows),
                 }
                 if self.head_live_tokens_gating
                 else {}
@@ -6522,6 +7254,7 @@ class PreparedDecoder:
                 local_slice, runtime=None, coordinator=coordinator,
                 session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace,
                 **chunk_live_kwargs)
+            self.head_live_tokens_gating = _effective_head_live_gating(self.head, self.head_live_tokens_gating)
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
@@ -6536,6 +7269,7 @@ class PreparedDecoder:
             gather=not vocabulary_parallel and not dp_ep,
             workspace=workspace,
             **head_live_kwargs)
+        self.head_live_tokens_gating = _effective_head_live_gating(self.head, self.head_live_tokens_gating)
 
         self.local_logits = self.head.output if vocabulary_parallel else scratch.local_logits
         self.head.functional(session=session, dynamic_indices=True)
@@ -6606,6 +7340,77 @@ class PreparedDecoder:
             return self.head.projection(hidden_chunk, output=output, live_tokens=live_tokens)
         return self.head.projection(hidden_chunk, output=output)
 
+    def project_deferred_head(
+        self,
+        hidden: torch.Tensor,
+        metadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the deferred target vocabulary head and compact-hidden expansion."""
+        samples = metadata.sample_indices
+        if getattr(self, "head_chunk_rows", None) is not None:
+            chunk = self.head_chunk_rows
+            head = self.weights.head
+            head_cols = head.shape[0] if isinstance(head, torch.Tensor) else head.out_features
+            logits_dtype = torch.float32 if isinstance(head, torch.Tensor) else torch.bfloat16
+            logits = torch.empty(
+                (hidden.shape[0], head_cols),
+                dtype=logits_dtype,
+                device=hidden.device,
+            )
+            chunk_head_live = None
+            if (
+                getattr(self, "head_live_tokens_gating", False)
+                and getattr(metadata, "live_counts", None) is not None
+                and self.mode == "verify"
+            ):
+                if self.compact_head:
+                    chunk_head_live = metadata.live_counts[:1].to(torch.int32)
+                elif (
+                    samples.numel() > 0
+                    and metadata.starts.numel() > 0
+                    and samples.numel() % metadata.starts.numel() == 0
+                ):
+                    width = samples.numel() // metadata.starts.numel()
+                    chunk_head_live = (metadata.live_counts[1:2] * width).to(torch.int32)
+            for r0 in range(0, hidden.shape[0], chunk):
+                rem = min(chunk, hidden.shape[0] - r0)
+                proj_kwargs = {}
+                if chunk_head_live is not None:
+                    proj_kwargs["live_tokens"] = (chunk_head_live - r0).clamp(0, rem).to(torch.int32)
+                if rem == chunk:
+                    self.project_head(hidden[r0:r0 + chunk], output=logits[r0:r0 + chunk], **proj_kwargs)
+                else:
+                    pad_h = torch.zeros((chunk, hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
+                    pad_h[:rem].copy_(hidden[r0:r0 + rem])
+                    pad_out = torch.empty((chunk, logits.shape[1]), dtype=logits.dtype, device=logits.device)
+                    self.project_head(pad_h, output=pad_out, **proj_kwargs)
+                    logits[r0:r0 + rem].copy_(pad_out[:rem])
+        else:
+            head_live = None
+            if (
+                getattr(self, "head_live_tokens_gating", False)
+                and getattr(metadata, "live_counts", None) is not None
+            ):
+                if self.compact_head:
+                    head_live = metadata.live_counts[:1]
+                elif (
+                    self.mode == "verify"
+                    and samples.numel() > 0
+                    and metadata.starts.numel() > 0
+                    and samples.numel() % metadata.starts.numel() == 0
+                ):
+                    width = samples.numel() // metadata.starts.numel()
+                    head_live = (metadata.live_counts[1:2] * width).to(torch.int32)
+            head_call_kwargs = {"live_tokens": head_live} if head_live is not None else {}
+            logits = self.head(
+                hidden,
+                row_indices=samples if (self.compact_head and not self.compact_logits) else None,
+                **head_call_kwargs,
+            )
+        if self.compact_head and not self.compact_logits:
+            hidden = hidden[samples]
+        return hidden, logits
+
     def __call__(
         self,
         metadata,
@@ -6646,34 +7451,20 @@ class PreparedDecoder:
         has_draft_ctx = draft_ctx is not None
         if getattr(self, "dp_ep_cp", False):
             s_tok = self.shard_tokens
-            res_a = embedding[:s_tok, None, :].expand(-1, 4, -1).contiguous()
-            res_b = embedding[s_tok:2 * s_tok, None, :].expand(-1, 4, -1).contiguous()
+            res_a, pre_mix_a = init_mhc_streams(embedding[:s_tok])
+            res_b, pre_mix_b = init_mhc_streams(embedding[s_tok:2 * s_tok])
             incoming = (res_a, res_b)
-            pre_mix_a = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix_a[:, 0].fill_(1)
-            pre_mix_b = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix_b[:, 0].fill_(1)
             pre_mix = (pre_mix_a, pre_mix_b)
         elif getattr(self, "row_shard_dma", False):
-            s_tok = self.shard_tokens
-            res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
-            res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
+            res_a, pre_mix_a = init_mhc_streams(embedding, row_indices=self.shard_rows_a)
+            res_b, pre_mix_b = init_mhc_streams(embedding, row_indices=self.shard_rows_b)
             incoming = (res_a, res_b)
-            pre_mix_a = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix_a[:, 0].fill_(1)
-            pre_mix_b = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix_b[:, 0].fill_(1)
             pre_mix = (pre_mix_a, pre_mix_b)
         elif getattr(self, "row_shard_roce", False):
-            s_tok = self.shard_tokens
-            res_sh = torch.index_select(embedding, 0, self.shard_rows)[:, None, :].expand(-1, 4, -1).contiguous()
+            res_sh, pre_mix = init_mhc_streams(embedding, row_indices=self.shard_rows)
             incoming = (res_sh,)
-            pre_mix = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix[:, 0].fill_(1)
         else:
-            residual = embedding[:, None, :].expand(-1, 4, -1).contiguous()
-            pre_mix = torch.zeros((embedding.shape[0], 4), dtype=torch.float32, device=embedding.device)
-            pre_mix[:, 0].fill_(1)
+            residual, pre_mix = init_mhc_streams(embedding)
             incoming = (residual,)
         indices = self.window_metadata(metadata)
         shard_inputs = None
@@ -6742,9 +7533,11 @@ class PreparedDecoder:
             )
         if getattr(self, "row_shard_attention", False) or getattr(self, "dp_ep_cp", False):
             selection = ((None, None), None, None)
-        else:
+        elif getattr(self, "_needs_initial_selection", True):
             selection_rows = self.shard_tokens if getattr(self, "row_shard_roce_attn", False) else embedding.shape[0]
             selection = (torch.full((selection_rows, 512), -1, dtype=torch.int32, device=embedding.device), None, None)
+        else:
+            selection = (None, None, None)
         staging = (None if self.staging_shape is None else torch.empty(
             self.staging_shape, dtype=torch.uint8, device=embedding.device))
         layer_staging = (None if self.layer_staging_shape is None else torch.empty(
@@ -6794,8 +7587,11 @@ class PreparedDecoder:
                 metadata = suffix.metadata
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
                 boundary = state, attn_mix
-                selection = (torch.full((metadata.positions.numel(), 512), -1,
-                                       dtype=torch.int32, device=embedding.device), None, None)
+                if getattr(self, "_boundary_needs_selection", {}).get(index, True):
+                    selection = (torch.full((metadata.positions.numel(), 512), -1,
+                                           dtype=torch.int32, device=embedding.device), None, None)
+                else:
+                    selection = (None, None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
             if aux_parts is not None and index in aux_slots:
                 part = _mean_four_streams_bf16(incoming[0])
@@ -6884,9 +7680,11 @@ class PreparedDecoder:
         samples = metadata.sample_indices
         all_rows = self.scoring is not None or self.compact_head
         hidden = _normalized_head(
-            residual if all_rows else residual[samples],
-            pre_mix if all_rows else pre_mix[samples],
-            self.weights.norm, self.weights.config.text["rms_norm_eps"],
+            residual,
+            pre_mix,
+            self.weights.norm,
+            self.weights.config.text["rms_norm_eps"],
+            sample_indices=None if all_rows else samples,
         )
         incoming = residual = pre_mix = None
         if self.scoring is not None:
@@ -6894,61 +7692,8 @@ class PreparedDecoder:
             hidden = hidden[samples]
         if defer_head:
             logits = None
-        elif getattr(self, "head_chunk_rows", None) is not None:
-            chunk = self.head_chunk_rows
-            logits = torch.empty((hidden.shape[0], self.weights.head.shape[0]), dtype=torch.float32, device=hidden.device)
-            chunk_head_live = None
-            if (
-                getattr(self, "head_live_tokens_gating", False)
-                and getattr(metadata, "live_counts", None) is not None
-                and self.mode == "verify"
-            ):
-                if self.compact_head:
-                    chunk_head_live = metadata.live_counts[:1].to(torch.int32)
-                elif (
-                    samples.numel() > 0
-                    and metadata.starts.numel() > 0
-                    and samples.numel() % metadata.starts.numel() == 0
-                ):
-                    width = samples.numel() // metadata.starts.numel()
-                    chunk_head_live = (metadata.live_counts[1:2] * width).to(torch.int32)
-            for r0 in range(0, hidden.shape[0], chunk):
-                rem = min(chunk, hidden.shape[0] - r0)
-                proj_kwargs = {}
-                if chunk_head_live is not None:
-                    proj_kwargs["live_tokens"] = (chunk_head_live - r0).clamp(0, rem).to(torch.int32)
-                if rem == chunk:
-                    self.project_head(hidden[r0:r0 + chunk], output=logits[r0:r0 + chunk], **proj_kwargs)
-                else:
-                    pad_h = torch.zeros((chunk, hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
-                    pad_h[:rem].copy_(hidden[r0:r0 + rem])
-                    pad_out = torch.empty((chunk, logits.shape[1]), dtype=logits.dtype, device=logits.device)
-                    self.project_head(pad_h, output=pad_out, **proj_kwargs)
-                    logits[r0:r0 + rem].copy_(pad_out[:rem])
         else:
-            head_live = None
-            if (
-                getattr(self, "head_live_tokens_gating", False)
-                and getattr(metadata, "live_counts", None) is not None
-            ):
-                if self.compact_head:
-                    head_live = metadata.live_counts[:1]
-                elif (
-                    self.mode == "verify"
-                    and samples.numel() > 0
-                    and metadata.starts.numel() > 0
-                    and samples.numel() % metadata.starts.numel() == 0
-                ):
-                    width = samples.numel() // metadata.starts.numel()
-                    head_live = (metadata.live_counts[1:2] * width).to(torch.int32)
-            head_call_kwargs = {"live_tokens": head_live} if head_live is not None else {}
-            logits = self.head(
-                hidden,
-                row_indices=samples if (self.compact_head and not self.compact_logits) else None,
-                **head_call_kwargs,
-            )
-        if not defer_head and self.compact_head and not self.compact_logits:
-            hidden = hidden[samples]
+            hidden, logits = self.project_deferred_head(hidden, metadata)
         if aux_parts is not None:
             missing = [
                 layer_index

@@ -11,9 +11,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 from typing import TYPE_CHECKING, Any, ClassVar
 import uuid
@@ -52,6 +54,120 @@ DEFAULT_PREDICTOR_MODELS: frozenset[str] = frozenset({
     "deepseek41",
     "deepseek41-trellismx-2.35bpw",
 })
+
+MAX_CACHE_METADATA_BYTES = 128 * 1024 * 1024
+_CACHE_READ_CHUNK_BYTES = 1024 * 1024
+_MAX_CACHE_JSON_DEPTH = 128
+
+
+def _cache_file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_cache_regular_snapshot(path: Path, *, max_bytes: int) -> bytes:
+    """Read one bounded, non-blocking, identity-pinned snapshot of a regular cache file."""
+    if max_bytes < 0:
+        raise ValueError("cache read bound must be non-negative")
+    try:
+        entry = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"cache path is unavailable: {path}: {exc}") from exc
+    if not stat.S_ISREG(entry.st_mode):
+        raise ValueError(f"cache path is not a regular file: {path}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"failed to open cache path {path}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"cache path is not a regular file: {path}")
+        if _cache_file_identity(before) != _cache_file_identity(entry):
+            raise ValueError(f"cache path changed before reading: {path}")
+        if before.st_size > max_bytes:
+            raise ValueError(f"cache file exceeds {max_bytes} bytes: {path}")
+        chunks = []
+        total = 0
+        while True:
+            remaining = max_bytes + 1 - total
+            chunk = os.read(fd, min(_CACHE_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"cache file exceeds {max_bytes} bytes: {path}")
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"failed to read cache file {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if _cache_file_identity(after) != _cache_file_identity(before):
+        raise ValueError(f"cache file changed while reading: {path}")
+    if total != before.st_size:
+        raise ValueError(f"cache file changed while reading: {path}")
+    try:
+        current = os.stat(path)
+        entry_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"cache file changed while reading: {path}") from exc
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or not stat.S_ISREG(entry_after.st_mode)
+        or _cache_file_identity(current) != _cache_file_identity(before)
+        or _cache_file_identity(entry_after) != _cache_file_identity(before)
+    ):
+        raise ValueError(f"cache file changed while reading: {path}")
+    return b"".join(chunks)
+
+
+def _parse_cache_json(raw: bytes, path: Path) -> dict:
+    """Strictly parse bounded cache metadata JSON with a nesting limit."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate cache metadata key {key!r}")
+            result[key] = value
+        return result
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite cache metadata number {token}")
+        return value
+
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_constant=finite,
+            parse_float=finite,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid cache metadata JSON at {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"cache metadata at {path} must be a JSON object")
+    pending = [(parsed, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, dict):
+            if depth > _MAX_CACHE_JSON_DEPTH:
+                raise ValueError(f"cache metadata JSON at {path} nested too deeply")
+            pending.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            if depth > _MAX_CACHE_JSON_DEPTH:
+                raise ValueError(f"cache metadata JSON at {path} nested too deeply")
+            pending.extend((child, depth + 1) for child in value)
+    return parsed
 
 
 def default_predictor_revision(model_tag: str) -> str:
@@ -243,9 +359,89 @@ def _round_up(n: int, align: int) -> int:
     return ((n + align - 1) // align) * align
 
 
+_FILE_SHA256_MAX_BYTES = 64 << 30
+
+
 def _file_sha256(path: Path) -> str:
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
+    """Hash one regular non-symlink cache/segment file from a bounded, identity-checked snapshot."""
+    path = Path(path)
+    try:
+        before_entry = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{path}: cache file cannot be inspected: {exc}") from exc
+    if not stat.S_ISREG(before_entry.st_mode):
+        raise ValueError(f"{path}: cache file must be a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{path}: cache file cannot be opened: {exc}") from exc
+
+    def identity(info):
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{path}: cache file must be a regular file")
+        if identity(before) != identity(before_entry):
+            raise ValueError(f"{path}: cache file changed while hashing")
+        if before.st_size > _FILE_SHA256_MAX_BYTES:
+            raise ValueError(
+                f"{path}: cache file exceeds {_FILE_SHA256_MAX_BYTES} bytes"
+            )
+        while True:
+            try:
+                chunk = os.read(fd, 1 << 20)
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                raise ValueError(f"{path}: cache file cannot be read: {exc}") from exc
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _FILE_SHA256_MAX_BYTES:
+                raise ValueError(
+                    f"{path}: cache file exceeds {_FILE_SHA256_MAX_BYTES} bytes"
+                )
+            digest.update(chunk)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"{path}: cache file cannot be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if total != before.st_size or identity(before) != identity(after):
+        raise ValueError(f"{path}: cache file changed while hashing")
+    try:
+        after_target = os.stat(path)
+        after_entry = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(
+            f"{path}: cache file changed while hashing: {exc}"
+        ) from exc
+    if (
+        not stat.S_ISREG(after_target.st_mode)
+        or identity(after_target) != identity(before)
+        or not stat.S_ISREG(after_entry.st_mode)
+        or (after_entry.st_mode, *identity(after_entry))
+        != (before_entry.st_mode, *identity(before_entry))
+        or identity(after_entry) != identity(before)
+    ):
+        raise ValueError(f"{path}: cache file changed while hashing")
+    return digest.hexdigest()
 
 
 def _write_bytes_atomic(path: Path, data: bytes) -> None:
@@ -1451,8 +1647,13 @@ class TieredExpertExtentPacker:
         if not (self._manifest_path.exists() and self._dir_path.exists()):
             return False
         try:
-            meta = json.loads(self._manifest_path.read_text())
-        except Exception:
+            meta = _parse_cache_json(
+                _read_cache_regular_snapshot(
+                    self._manifest_path, max_bytes=MAX_CACHE_METADATA_BYTES,
+                ),
+                self._manifest_path,
+            )
+        except (OSError, ValueError):
             return False
         if (
             meta.get("format", "single_slab_v1") != "single_slab_v1"
@@ -1469,11 +1670,23 @@ class TieredExpertExtentPacker:
             or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
         ):
             return False
-        segs = [self.extents_dir / name for name in meta.get("segments", ())]
+        segments = meta.get("segments", ())
+        if not isinstance(segments, list):
+            return False
+        try:
+            segs = [self.extents_dir / name for name in segments]
+        except TypeError:
+            return False
         if not segs or not all(p.exists() for p in segs):
             return False
         expected_dir_bytes = self.config.num_layers * self.config.num_experts * 24
-        if self._dir_path.stat().st_size != expected_dir_bytes:
+        try:
+            raw_dir = _read_cache_regular_snapshot(
+                self._dir_path, max_bytes=expected_dir_bytes,
+            )
+        except (OSError, ValueError):
+            return False
+        if len(raw_dir) != expected_dir_bytes:
             return False
         if (
             self._scales_path.exists()
@@ -1486,7 +1699,6 @@ class TieredExpertExtentPacker:
                 csf_resident_scales=layout.csf_resident_scales,
             )
         self._seg_paths = segs
-        raw_dir = self._dir_path.read_bytes()
         self._existing_dir_entries = [
             (seg_idx, rel_off, nbytes)
             for seg_idx, _pad, rel_off, nbytes in struct.iter_unpack("<IIQQ", raw_dir)

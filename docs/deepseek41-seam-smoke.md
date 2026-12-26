@@ -44,6 +44,10 @@ The smoke runs three offline checks:
 - The manifest is passed to `scripts/deepseek41_lossless_preflight.py::audit`
   and `hyperflare_recipes/recipes/deepseek41/shadow_manifest_audit.py::audit_shadow_manifest`
   so codec/switch policy and shadow capacity rules keep one implementation.
+- `hyperflare_recipes/recipes/deepseek41/manifest_gate.py::audit_export_manifest`
+  also audits the manifest for missing replay-required keys, stale DP-EP fields,
+  invalid declarations, and cross-field conflicts, so the seam does not accept
+  a manifest that the pre-export gate rejects.
 
 ## External package stages
 
@@ -60,7 +64,9 @@ python3 scripts/deepseek41_seam_smoke.py \
 Use the package's actual shadow cap, or omit it for a package without shadow
 tables. `--manifest` accepts a `deepseek41` preparation with typed
 `key`, `scope`, and `value` entries or a projection in the offline fixture
-format. The full recipe omits the cap when shadows are disabled. The smoke
+format. Typed preparation value nesting is bounded at 64 levels; deeper
+`list_value` input is reported as a manifest issue instead of raising.
+The full recipe omits the cap when shadows are disabled. The smoke
 compares supplied parameters against the inspected layout, codecs, capacity,
 CP groups, sharded KV settings, narrow lane cap and shadow fields. The live
 health response must match the entire parallelism contract. Inspection also
@@ -80,10 +86,31 @@ fingerprint of the key. The report records the fingerprint, not the key.
 This prevents silent truncation or padding of a malformed profile.
 It does not establish publisher trust or implement signature verification.
 
+For an external package or a converted ignition package, the smoke first
+audits the export container on CPU with the existing final package gate
+(`hyperflare_recipes/recipes/deepseek41/export_package_gate.py`). It audits an explicit
+package file or `model.safetensors` inside a package directory, including
+header framing, required metadata tensors, payload coverage, and companion
+headers. A container failure fails before `ember inspect` or `ember serve`
+starts; an empty directory without a primary file records a skipped container
+check. The result is in `checks.package_container`.
+
 The package must have a signed content ID. `ember inspect --json
 --require-content-id` must verify that ID with the supplied publisher before
-`ember serve --contract --ep-shadow auto` starts. The loopback `/health`
-response must report `serving`, matching DP-EP settings, seeded graphs,
+`ember serve --contract --ep-shadow auto` starts. The seam requires both
+`content_id` and `content_recomputed_id` to equal the same canonical 64-character
+lowercase hexadecimal SHA-256 string that Ember emits, rejecting malformed IDs
+even when `content_verified` is true. Before serving, the smoke
+attests the inspected served graph catalog on CPU: every served graph must
+match its supported name and geometry, a declared packed tool mask must have
+valid planes and split-graph geometry (`packed_tool_mask.state == "declared"`),
+and a manifest that requests `packed_grammar_mask` requires that declaration.
+An absent mask is accepted only when the manifest does not request one; an
+incomplete or malformed mask fails before `ember serve` starts. For a split SA
+extension, pass `--sa-extension-depth D` or supply `sa_extension_depth` in the
+manifest (default zero) so the mask width and verify graph names are checked
+against the extended geometry. The loopback `/health` response must report
+`serving`, matching DP-EP settings, seeded graphs,
 a completed or inactive self-test and Engram warm state `done` or `off`.
 The smoke waits for deferred graph seeding and active warming. A permanent
 lazy graph or unsettled Engram fails this stricter readiness check.
@@ -100,6 +127,8 @@ the converted package. Add export arguments with `--ignition-arg=...`.
 
 The readiness check waits through connection refusal and Ember's HTTP 503
 `starting` self-test state. A failed self-test or drain stops the run.
+Each loopback `/health` and `/v1/models` response body is capped at 4 MiB;
+an oversized response fails the stage before JSON parsing.
 Shutdown allows up to 12 seconds for Ember's ten-second stop and worker
 cleanup, within the remaining deadline.
 
@@ -113,9 +142,11 @@ fails the live run. The runner terminates and reaps its child processes.
 The command prints a sorted JSON report. `ok` is true when all executed checks
 pass. `mode` and `live_seam_ran` separate metadata checks from executed external
 stages. `checks.sibling_config_absent` records the candidate paths and any
-present files; `checks.manifest_contract` records the seam contract, lossless
-preflight, and shadow audit results; `external` records any export, inspect, or
-serve stage with status, return code and elapsed seconds when available. The
-command exits `0` for a passing smoke, `1` for seam failures, and `2` for
-invalid arguments or input files. Temporary work directories are removed after
+present files; `checks.package_container` records the container audit result,
+seal, or a skip reason when no primary file exists; `checks.manifest_contract`
+records the seam contract, lossless preflight, shadow audit, and manifest-gate
+results; `external` records any export, inspect, or serve stage with status,
+return code and elapsed seconds when available. The command exits `0` for a
+passing smoke, `1` for seam failures, and `2` for invalid arguments or input
+files. Temporary work directories are removed after
 the run unless `--keep` is passed or `--workdir` names a caller-owned directory.

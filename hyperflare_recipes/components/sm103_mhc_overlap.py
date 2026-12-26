@@ -36,6 +36,7 @@ from ignition.preparation.tuning import declare
 
 from .native_operator import native_contract, native_plan
 from .sm103 import is_sm103
+from .sm103_mhc_zero_roles import mhc_aux_barrier_elements, mhc_aux_barrier_range
 
 MHC_SEAM_COMPONENT = "flare.sm103.mhc_seam"
 RMSNORM_F8_COMPONENT = "flare.sm103.rmsnorm_f8_128x4"
@@ -59,7 +60,7 @@ def _get_mhc_aux_scratch(device: torch.device, aux_stream: int) -> tuple[torch.T
 
         with torch.cuda.device(resolved):
             ws = persistent_empty((40 * MHC_AUX_MAX_ROWS * 25,), dtype=torch.float32, device=resolved)
-            bar = persistent_zeros(((MHC_AUX_MAX_ROWS + 3) // 4,), dtype=torch.int32, device=resolved)
+            bar = persistent_zeros((mhc_aux_barrier_elements(MHC_AUX_MAX_ROWS),), dtype=torch.int32, device=resolved)
         pair = (ws, bar)
         _AUX_SCRATCH_BY_STREAM[key] = pair
     return pair
@@ -1615,6 +1616,13 @@ class _FusedEngramIdentityBuffers:
         for tensor in (self.zero_x_small, self.zero_post, self.eye_comb):
             record_numeric_tensor(tensor)
 
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Export the two all-zero identity surrogates; keep the identity matrix stored."""
+        return tuple(
+            (int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size()))
+            for tensor in (self.zero_x_small, self.zero_post)
+        )
+
 
 class _FusedEngramDecoderForward:
     """Picklable DeepseekDecoderLayer.forward fusing mhc_post + engram_gate (+ decode seam + aux mega_mhc)."""
@@ -1784,6 +1792,20 @@ class _FusedEngramDecoderForward:
         return out, lazy_data
 
 
+class _MhcAuxBarrierResource:
+    """Retain the zero-initialized mHC auxiliary-stream barrier for reference export."""
+
+    def __init__(self, barrier):
+        self.barrier = barrier
+
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        return (
+            mhc_aux_barrier_range(
+                self.barrier.data_ptr(), MHC_AUX_MAX_ROWS, self.barrier.element_size()
+            ),
+        )
+
+
 def bind_engram_mhc_fusion(
     model,
     rows_list,
@@ -1819,7 +1841,7 @@ def bind_engram_mhc_fusion(
     device = eligible[0].attn_layernorm.weight.device
     buffers = _FusedEngramIdentityBuffers(max(rows_small), max_prefill_rows, 5120, device)
     aux_handle = aux_stream.cuda_stream
-    _get_mhc_aux_scratch(device, aux_handle)
+    _ws, aux_barrier = _get_mhc_aux_scratch(device, aux_handle)
 
     # Warm aux mHC kernel / deep_gemm.mega_mhc(..., y_fp8=None) for small rows before CUDA graph capture.
     sample_layer = eligible[0]
@@ -1850,4 +1872,4 @@ def bind_engram_mhc_fusion(
         layer.forward = _FusedEngramDecoderForward(
             layer, rows_small, aux_handle, buffers, cache_str,
         )
-    return (buffers,)
+    return (buffers, _MhcAuxBarrierResource(aux_barrier))

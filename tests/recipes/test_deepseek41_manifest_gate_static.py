@@ -7,13 +7,17 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = REPO_ROOT / "hyperflare_recipes/recipes/deepseek41/manifest_gate.py"
@@ -39,6 +43,7 @@ presets_spec = importlib.util.spec_from_file_location(
 assert presets_spec is not None and presets_spec.loader is not None
 presets = importlib.util.module_from_spec(presets_spec)
 presets_spec.loader.exec_module(presets)
+script = _load_module("_deepseek41_manifest_gate_script_test", SCRIPT_PATH)
 
 
 def _dp_ep_manifest(**overrides) -> dict:
@@ -284,6 +289,35 @@ class ManifestGateTests(unittest.TestCase):
         self.assertTrue(any("ep_combine_codec: stale DP-EP manifest metadata" in issue
                             for issue in report.issues), report.issues)
 
+    def test_ep_ping_pong_is_compared_and_rejected_by_recipe_contract(self) -> None:
+        prepared = _dp_ep_manifest()
+        row = {
+            "attention_parallel": "dp", "expert_parallel": "ep",
+            "dp_world_size": 4, "ep_world_size": 4,
+            "ep_dispatch_codec": "mxfp8", "ep_combine_codec": "bf16",
+            "ep_expert_layout": "interleaved", "ep_max_local_tokens": 4096,
+            "ep_hetero_recv_tokens": 0, "ep_ping_pong": False,
+        }
+        self.assertEqual(gate.inspect_issues(prepared, {"parallelism": row}), [])
+        omitted = {key: value for key, value in row.items() if key != "ep_ping_pong"}
+        self.assertEqual(gate.inspect_issues(prepared, {"parallelism": omitted}), [])
+        mismatched = gate.inspect_issues(
+            prepared, {"parallelism": dict(row, ep_ping_pong=True)},
+        )
+        self.assertTrue(any("ep_ping_pong: inspect disagrees with preparation" in issue
+                            for issue in mismatched), mismatched)
+        self.assertTrue(any("ep_ping_pong: DeepSeek V4.1 recipe exports ping-pong disabled" in issue
+                            for issue in mismatched), mismatched)
+
+        report = gate.audit_export_manifest(_dp_ep_manifest(ep_ping_pong=True), argv=["--dp-ep"])
+        self.assertFalse(report.ok)
+        self.assertTrue(any("ep_ping_pong: DeepSeek V4.1 recipe exports ping-pong disabled" in issue
+                            for issue in report.issues), report.issues)
+        report = gate.audit_export_manifest(_dp_ep_manifest(ep_ping_pong="yes"), argv=["--dp-ep"])
+        self.assertFalse(report.ok)
+        self.assertTrue(any("ep_ping_pong: expected boolean" in issue for issue in report.issues),
+                        report.issues)
+
     def test_shadow_audit_composes_for_csf_capacities_and_presets(self) -> None:
         missing_caps = _dp_ep_manifest(
             expert_scale_compression="csf",
@@ -369,6 +403,48 @@ class ManifestGateTests(unittest.TestCase):
         payload["ep_shadow_selection"] = "router_correction_bias"
         self.assertFalse(gate.audit_export_manifest(payload).ok)
 
+    def test_budget_only_profile_selects_router_bias_in_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "budget-only.json"
+            budgets = [1] * 40
+            profile.write_text(json.dumps({"shadow_experts": budgets}), encoding="utf-8")
+            raw = profile.read_bytes()
+            manifest = _shadow_csf_manifest(
+                shadow_experts=1,
+                layer_budgets=budgets,
+                ep_shadow_profile_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+            report = gate.audit_export_manifest(
+                manifest,
+                argv=["--dp-ep", "--ep-shadow-profile", str(profile)],
+            )
+            self.assertTrue(report.ok, report.issues)
+            wrong = dict(manifest, ep_shadow_selection="profile")
+            report = gate.audit_export_manifest(
+                wrong,
+                argv=["--dp-ep", "--ep-shadow-profile", str(profile)],
+            )
+            self.assertFalse(report.ok)
+            self.assertTrue(
+                any("ep_shadow_selection" in issue and "router_correction_bias" in issue
+                    for issue in report.issues),
+                report.issues,
+            )
+
+            routing = Path(tmp) / "routing.json"
+            routing.write_text(json.dumps({"counts": [[1] * 384] * 40}), encoding="utf-8")
+            routing_raw = routing.read_bytes()
+            routing_manifest = _shadow_csf_manifest(
+                shadow_experts=1,
+                selection="profile",
+                ep_shadow_profile_sha256=hashlib.sha256(routing_raw).hexdigest(),
+            )
+            report = gate.audit_export_manifest(
+                routing_manifest,
+                argv=["--dp-ep", "--ep-shadow-profile", str(routing)],
+            )
+            self.assertTrue(report.ok, report.issues)
+
     def test_preset_auto_cap_matches_recipe_resolution(self):
         budget = list(presets.preset_layer_budgets("k2"))
         manifest = _shadow_csf_manifest(shadow_experts=max(budget), layer_budgets=budget,
@@ -393,8 +469,12 @@ class ManifestGateTests(unittest.TestCase):
             del broken[key]
             self.assertFalse(gate.audit_export_manifest(broken).ok, key)
         for change in ({"dp_ep_narrow_max_fleet_concurrency": 3}, {"dp_ep_cp_sharded_kv_capacities": [1, 3]},
-                       {"ep_prefill_tbo_min_tokens": 512}):
+                       {"ep_prefill_tbo_min_tokens": 512}, {"dp_ep_cp_group_sizes": [2]}):
             self.assertFalse(gate.audit_export_manifest(payload | change).ok, change)
+        report = gate.audit_export_manifest(payload | {"dp_ep_cp_group_sizes": [2]})
+        self.assertTrue(any("dp_ep_cp_sharded_kv_group_size: 4 is not declared in "
+                            "dp_ep_cp_group_sizes [2]" in issue for issue in report.issues),
+                        report.issues)
 
     def test_resolved_tbo_threshold_and_coexec_receive_budget(self):
         prefill = _dp_ep_manifest(dp_ep_prefill_tbo=True, ep_hetero_recv_tokens=2048,
@@ -446,6 +526,36 @@ class ManifestGateTests(unittest.TestCase):
         self.assertTrue(any("draft_w4a4_mx: requires dp_ep=true" in issue
                             for issue in report.issues), report.issues)
 
+    def test_recipe_dependency_relations(self) -> None:
+        narrow_dma = _dp_ep_manifest(
+            dp_ep_narrow_max_fleet_concurrency=2,
+            dp_ep_narrow_dma_mxfp8=True,
+        )
+        self.assertTrue(gate.audit_export_manifest(narrow_dma).ok)
+        self.assertTrue(gate.audit_export_manifest({**narrow_dma, "stream_overlap": True}).ok)
+        report = gate.audit_export_manifest({**narrow_dma, "stream_overlap": False})
+        self.assertFalse(report.ok)
+        self.assertTrue(any("dp_ep_narrow_dma_mxfp8 requires stream_overlap=true" in issue
+                            for issue in report.issues), report.issues)
+
+        report = gate.audit_export_manifest(_dp_ep_manifest(dp_ep_cp_zigzag=True))
+        self.assertFalse(report.ok)
+        self.assertTrue(any("dp_ep_cp_zigzag requires dp_ep_cp_prefill=true" in issue
+                            for issue in report.issues), report.issues)
+        report = gate.audit_export_manifest(
+            _dp_ep_manifest(dp_ep_cp_prefill=False, dp_ep_cp_zigzag=True)
+        )
+        self.assertFalse(report.ok)
+        self.assertTrue(any("dp_ep_cp_zigzag requires dp_ep_cp_prefill=true" in issue
+                            for issue in report.issues), report.issues)
+        report = gate.audit_export_manifest(_dp_ep_manifest(
+            dp_ep_cp_prefill=True,
+            dp_ep_cp_zigzag=True,
+            dp_ep_cp_group_sizes=[4],
+            ep_cp_prefill_max_tokens=2048,
+        ))
+        self.assertTrue(report.ok, report.issues)
+
     def test_gzip_cli_exit_codes_and_duplicate_input(self) -> None:
         manifest = _dp_ep_manifest()
         argv = ["--dp-ep"]
@@ -490,6 +600,195 @@ class ManifestGateTests(unittest.TestCase):
                     self.assertEqual(run.returncode, 2, run.stderr)
                     self.assertIn("nested too deeply" if token.startswith("[") else "non-finite", run.stderr)
 
+    def test_manifest_gate_can_pin_shadow_csf_mode_when_metadata_omits_it(self):
+        # Ember inspection rows report shadow capacities without scale mode.
+        native = _dp_ep_manifest(
+            ep_shadow_experts=4,
+            ep_shadow_selection="router_correction_bias",
+        )
+        csf = _shadow_csf_manifest(shadow_experts=4)
+        del csf["expert_scale_compression"]
+        self.assertFalse(gate.audit_export_manifest(native).ok)
+        self.assertTrue(gate.audit_export_manifest(
+            native, require_csf_capacities=False,
+        ).ok)
+        self.assertTrue(gate.audit_export_manifest(
+            csf, require_csf_capacities=True,
+        ).ok)
+        self.assertFalse(gate.audit_export_manifest(
+            csf, require_csf_capacities=False,
+        ).ok)
+        explicit_csf = _shadow_csf_manifest(shadow_experts=4)
+        self.assertFalse(gate.audit_export_manifest(
+            explicit_csf, require_csf_capacities=False,
+        ).ok)
+        self.assertTrue(any(
+            "conflicts with explicit expert_scale_compression" in issue
+            for issue in gate.audit_export_manifest(
+                explicit_csf, require_csf_capacities=False,
+            ).issues
+        ))
+        explicit_native = dict(native, expert_scale_compression="native")
+        self.assertFalse(gate.audit_export_manifest(
+            explicit_native, require_csf_capacities=True,
+        ).ok)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_path = root / "native-inspect.json"
+            native_path.write_text(json.dumps({"parallelism": native}), encoding="utf-8")
+            csf_path = root / "csf-inspect.json"
+            csf_path.write_text(json.dumps({"parallelism": csf}), encoding="utf-8")
+            for path, options, code in (
+                (native_path, [], 1),
+                (native_path, ["--csf"], 1),
+                (native_path, ["--no-csf"], 0),
+                (csf_path, [], 0),
+                (csf_path, ["--csf"], 0),
+                (csf_path, ["--no-csf"], 1),
+            ):
+                with self.subTest(path=path.name, options=options):
+                    run = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), str(path), *options],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+            conflict = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(native_path), "--csf", "--no-csf"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("not allowed with argument", conflict.stderr)
+
+    def test_split_grammar_and_sa_extension_relations_fail_closed(self) -> None:
+        valid = _dp_ep_manifest(
+            speculative_schedule="split",
+            split_speculative_drafts=6,
+            sa_extension_depth=9,
+            packed_grammar_mask=True,
+        )
+        report = gate.audit_export_manifest(valid)
+        self.assertTrue(report.ok, report.issues)
+        self.assertTrue(gate.audit_export_manifest(_dp_ep_manifest()).ok)
+
+        for change, pattern in (
+            ({"packed_grammar_mask": True}, "packed_grammar_mask: requires speculative_schedule"),
+            ({"packed_grammar_mask": True, "speculative_schedule": "fused"},
+             "packed_grammar_mask: requires speculative_schedule"),
+            ({"split_speculative_drafts": 2}, "split_speculative_drafts: requires speculative_schedule"),
+            ({"split_speculative_drafts": 2, "speculative_schedule": "fused"},
+             "split_speculative_drafts: requires speculative_schedule"),
+            ({"sa_extension_depth": 4, "dp_ep": True},
+             "sa_extension_depth: requires speculative_schedule"),
+            ({"sa_extension_depth": 15, "dp_ep": True, "speculative_schedule": "split"},
+             "sa_extension_depth: exceeds maximum total draft depth 15"),
+            ({
+                "sa_extension_depth": 10, "dp_ep": True, "speculative_schedule": "split",
+                "split_speculative_drafts": 6,
+            }, "split_speculative_drafts + sa_extension_depth (16) exceeds"),
+        ):
+            result = gate.audit_export_manifest(_dp_ep_manifest(**change))
+            self.assertFalse(result.ok, change)
+            self.assertTrue(any(pattern in issue for issue in result.issues), (change, result.issues))
+
+        missing_dp = gate.audit_export_manifest(
+            {"dp_ep": False, "speculative_schedule": "split", "sa_extension_depth": 4}
+        )
+        self.assertFalse(missing_dp.ok)
+        self.assertIn("sa_extension_depth: requires dp_ep=true", missing_dp.issues)
+
+        boundary = _dp_ep_manifest(
+            speculative_schedule="both",
+            split_speculative_drafts=6,
+            sa_extension_depth=9,
+            packed_grammar_mask=True,
+        )
+        self.assertTrue(gate.audit_export_manifest(boundary).ok)
+        # Omitted or zero split_speculative_drafts uses the conservative
+        # minimum-1 learned-depth bound (sa_extension_depth <= 14).
+        self.assertTrue(gate.audit_export_manifest(_dp_ep_manifest(
+            speculative_schedule="split",
+            split_speculative_drafts=0,
+            sa_extension_depth=14,
+        )).ok)
+        self.assertFalse(gate.audit_export_manifest(_dp_ep_manifest(
+            speculative_schedule="split",
+            split_speculative_drafts=0,
+            sa_extension_depth=15,
+        )).ok)
+
+        argv_report = gate.audit_export_manifest(
+            _dp_ep_manifest(packed_grammar_mask=True),
+            argv=["--dp-ep", "--packed-grammar-mask"],
+        )
+        self.assertFalse(argv_report.ok)
+        self.assertTrue(any("packed_grammar_mask: requires speculative_schedule" in issue
+                            for issue in argv_report.issues), argv_report.issues)
+
+    def test_recipe_cross_field_deployment_conflicts_fail_closed(self) -> None:
+        for change, pattern in (
+            ({"row_shard_prefill": True},
+             "dp_ep cannot accompany row_shard_prefill"),
+            ({"row_shard_prefill": True, "row_shard_attention": True},
+             "dp_ep cannot accompany row_shard_prefill"),
+            ({"speculation.vocabulary_parallel_sampling": True},
+             "dp_ep cannot accompany speculation.vocabulary_parallel_sampling"),
+            ({"prefill_dma_codec": "mxfp8", "dp_ep_narrow_max_fleet_concurrency": 1,
+              "dp_ep_narrow_dma_mxfp8": True},
+             "prefill_dma_codec compressed modes cannot accompany dp_ep_narrow_dma_mxfp8"),
+            ({"proposal_probabilities_dtype": "bfloat16",
+              "speculation.markov_head_quantization": "nvfp4"},
+             "proposal_probabilities_dtype=bfloat16 cannot accompany "
+             "speculation.markov_head_quantization=nvfp4"),
+            ({"proposal_probabilities_dtype": "bfloat16",
+              "speculation.vocabulary_parallel_sampling": True},
+             "proposal_probabilities_dtype=bfloat16 cannot accompany "
+             "speculation.vocabulary_parallel_sampling"),
+        ):
+            report = gate.audit_export_manifest(_dp_ep_manifest(**change))
+            self.assertFalse(report.ok, change)
+            self.assertTrue(any(pattern in issue for issue in report.issues),
+                            (change, report.issues))
+
+        markov_parallel = gate.audit_export_manifest({
+            "dp_ep": False,
+            "speculation.vocabulary_parallel_sampling": True,
+            "speculation.markov_head_quantization": "nvfp4",
+        })
+        self.assertFalse(markov_parallel.ok)
+        self.assertTrue(any(
+            "vocabulary_parallel_sampling cannot accompany "
+            "speculation.markov_head_quantization=nvfp4" in issue
+            for issue in markov_parallel.issues
+        ), markov_parallel.issues)
+
+        self.assertTrue(gate.audit_export_manifest({
+            "dp_ep": False, "row_shard_prefill": True,
+        }).ok)
+        self.assertTrue(gate.audit_export_manifest(
+            _dp_ep_manifest(
+                proposal_probabilities_dtype="bfloat16",
+                **{"speculation.markov_head_quantization": "fp8"},
+            )
+        ).ok)
+        self.assertTrue(gate.audit_export_manifest(
+            _dp_ep_manifest(
+                prefill_dma_codec="bf16",
+                dp_ep_narrow_max_fleet_concurrency=1,
+                dp_ep_narrow_dma_mxfp8=True,
+            )
+        ).ok)
+
+        argv_report = gate.audit_export_manifest(
+            _dp_ep_manifest(row_shard_prefill=True),
+            argv=["--dp-ep", "--row-shard-prefill"],
+        )
+        self.assertFalse(argv_report.ok)
+        self.assertTrue(any(
+            "dp_ep cannot accompany row_shard_prefill" in issue
+            for issue in argv_report.issues
+        ), argv_report.issues)
+
     def test_omitted_defaults_scopes_and_draft_aliases(self):
         argv = ["--dp-ep", "--dp-ep-verify-tbo", "--dp-ep-verify-tbo-min-tokens=627",
                 "--dp-ep-tbo-reserve-sms=8", "--prefill-dma-codec=bf16", "--speculative-schedule=fused",
@@ -525,6 +824,68 @@ class ManifestGateTests(unittest.TestCase):
                 self.assertIsInstance(parsed, dict)
         with self.assertRaisesRegex(ValueError, "spell out the full contract option"):
             gate._parse_argv(["--prefill-w4a4"])
+
+
+class ManifestGateScriptReaderTests(unittest.TestCase):
+    def test_read_export_json_fails_closed_on_non_regular_and_ctime_change(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missing = root / "missing.json"
+            with self.assertRaises((FileNotFoundError, ValueError)):
+                script.read_export_json(missing)
+
+            fifo = root / "inspect.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "must be a regular file"):
+                script.read_export_json(fifo)
+            link = root / "inspect-link.json"
+            link.symlink_to(fifo)
+            with self.assertRaisesRegex(ValueError, "must be a regular file"):
+                script.read_export_json(link)
+            run = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(fifo)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn("must be a regular file", run.stderr)
+
+            good = root / "inspect.json"
+            good.write_text('{"dp_ep": true}')
+            with good.open("rb") as stream:
+                real = os.fstat(stream.fileno())
+            changed = SimpleNamespace(
+                st_mode=real.st_mode, st_dev=real.st_dev, st_ino=real.st_ino,
+                st_size=real.st_size, st_mtime_ns=real.st_mtime_ns,
+                st_ctime_ns=real.st_ctime_ns + 1,
+            )
+            with mock.patch.object(os, "fstat", side_effect=[real, changed]):
+                with self.assertRaisesRegex(ValueError, "changed while reading"):
+                    script.read_export_json(good)
+
+    def test_atomic_path_replacement_during_read_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "inspect.json"
+            path.write_bytes(b"old-manifest")
+            replacement = root / "new-inspect.json"
+            replacement.write_bytes(b"new-manifest")
+            real_read = os.read
+            replaced = False
+
+            def replace_after_first_read(fd, count):
+                nonlocal replaced
+                chunk = real_read(fd, count)
+                if not replaced:
+                    os.replace(replacement, path)
+                    replaced = True
+                return chunk
+
+            with mock.patch.object(
+                os, "read", side_effect=replace_after_first_read
+            ):
+                with self.assertRaisesRegex(ValueError, "changed while reading"):
+                    script.read_export_json(path)
+            self.assertTrue(replaced)
 
 
 if __name__ == "__main__":

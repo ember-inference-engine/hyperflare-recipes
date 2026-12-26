@@ -222,8 +222,9 @@ def test_prepared_routed_experts_sets_tuning_live_tokens_invocation_key(monkeypa
         (64, 256),
         (78, 256),
         (96, 256),
-        # At/above M128 crossover (ep_nom * 6 >= 3072): retain 1024 floor (warm E2 hit).
-        (128, 1024),
+        # Exact equality (ep_nom * 6 == 3072 at T=128) joins the sparse 256 band
+        # for decode/verify graphs; strictly above retains the 1024 floor (warm E2 hit).
+        (128, 256),
         (157, 1024),
         (192, 1024),
         (256, 1024),
@@ -250,6 +251,7 @@ def test_dp_ep_benchmark_live_tokens_target_c1024_crossover(max_local_tokens, ex
         max_ep_tokens=12288,
         num_experts=96,
         top_k=6,
+        mode="verify",
     )
     assert actual == expected
 
@@ -285,6 +287,7 @@ def test_dp_ep_benchmark_live_tokens_draft_c1024_crossover(max_local_tokens, exp
         max_ep_tokens=5120,
         num_experts=32,
         top_k=3,
+        mode="draft",
     )
     assert actual == expected
 
@@ -294,51 +297,65 @@ def test_dp_ep_benchmark_live_tokens_boundaries_and_validation():
 
     # Exact Draft crossover boundary: 682 * 3 = 2046 < 2048 vs 683 * 3 = 2049 >= 2048.
     assert _dp_ep_benchmark_live_tokens(
-        world_size=1, max_local_tokens=682, max_ep_tokens=5120, num_experts=32, top_k=3,
+        world_size=1, max_local_tokens=682, max_ep_tokens=5120, num_experts=32, top_k=3, mode="draft",
     ) == 256
     assert _dp_ep_benchmark_live_tokens(
-        world_size=1, max_local_tokens=683, max_ep_tokens=5120, num_experts=32, top_k=3,
+        world_size=1, max_local_tokens=683, max_ep_tokens=5120, num_experts=32, top_k=3, mode="draft",
     ) == 1024
 
-    # Exact Target crossover boundary: 511 * 6 = 3066 < 3072 vs 512 * 6 = 3072 >= 3072.
+    # Target crossover boundary: 511 * 6 = 3066 < 3072 and exact equality
+    # 512 * 6 = 3072 on decode/verify use the sparse 256 band; equality on
+    # prefill (terminal_prefill 128 suffix) and strict exceedance keep 1024.
     assert _dp_ep_benchmark_live_tokens(
-        world_size=1, max_local_tokens=511, max_ep_tokens=12288, num_experts=96, top_k=6,
+        world_size=1, max_local_tokens=511, max_ep_tokens=12288, num_experts=96, top_k=6, mode="verify",
     ) == 256
     assert _dp_ep_benchmark_live_tokens(
-        world_size=1, max_local_tokens=512, max_ep_tokens=12288, num_experts=96, top_k=6,
+        world_size=1, max_local_tokens=512, max_ep_tokens=12288, num_experts=96, top_k=6, mode="verify",
+    ) == 256
+    assert _dp_ep_benchmark_live_tokens(
+        world_size=1, max_local_tokens=512, max_ep_tokens=12288, num_experts=96, top_k=6, mode="prefill",
+    ) == 1024
+    assert _dp_ep_benchmark_live_tokens(
+        world_size=1, max_local_tokens=513, max_ep_tokens=12288, num_experts=96, top_k=6, mode="verify",
     ) == 1024
 
     # Non-hetero (max_ep_tokens == ep_nom_tokens) always returns None.
     assert _dp_ep_benchmark_live_tokens(
-        world_size=4, max_local_tokens=64, max_ep_tokens=256, num_experts=96, top_k=6,
+        world_size=4, max_local_tokens=64, max_ep_tokens=256, num_experts=96, top_k=6, mode="verify",
     ) is None
     assert _dp_ep_benchmark_live_tokens(
-        world_size=4, max_local_tokens=512, max_ep_tokens=2048, num_experts=96, top_k=6,
+        world_size=4, max_local_tokens=512, max_ep_tokens=2048, num_experts=96, top_k=6, mode="verify",
     ) is None
 
     # Sub-2048 HeteroSplit preserves raw ep_nom_tokens.
     assert _dp_ep_benchmark_live_tokens(
-        world_size=4, max_local_tokens=16, max_ep_tokens=1024, num_experts=96, top_k=6,
+        world_size=4, max_local_tokens=16, max_ep_tokens=1024, num_experts=96, top_k=6, mode="verify",
     ) == 64
 
     # High top_k caps the small-M representative strictly below m128_crossover_rows.
     assert _dp_ep_benchmark_live_tokens(
-        world_size=4, max_local_tokens=16, max_ep_tokens=4096, num_experts=16, top_k=8,
+        world_size=4, max_local_tokens=16, max_ep_tokens=4096, num_experts=16, top_k=8, mode="verify",
     ) == 255
 
     # Invalid arguments fail closed.
-    valid = dict(world_size=4, max_local_tokens=64, max_ep_tokens=12288, num_experts=96, top_k=6)
-    for field in valid:
+    valid = dict(
+        world_size=4, max_local_tokens=64, max_ep_tokens=12288,
+        num_experts=96, top_k=6, mode="verify",
+    )
+    for field in ("world_size", "max_local_tokens", "max_ep_tokens", "num_experts", "top_k"):
         for bad in (0, -1, True, 1.5):
             with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
                 _dp_ep_benchmark_live_tokens(**{**valid, field: bad})
+    for bad in (None, "", "chunk", 1, True):
+        with pytest.raises(ValueError, match="mode must be 'prefill', 'decode', 'verify', or 'draft'"):
+            _dp_ep_benchmark_live_tokens(**{**valid, "mode": bad})
 
 
 def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligations():
     from hyperflare_recipes.recipes.deepseek41.decoder import _dp_ep_benchmark_live_tokens
 
     # Full Export 3 Wide C1024 (D=5/W=6 + --wide-packed-prefill) MoE shapes:
-    # (max_local_tokens, max_ep_tokens, num_experts, top_k, reserve_sms)
+    # (max_local_tokens, max_ep_tokens, num_experts, top_k, historical P5 key tag)
     target_decode_verify = [
         (t, 12288, 96, 6, 2)
         for t in (
@@ -384,11 +401,23 @@ def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligation
                 max_ep_tokens=max_ep,
                 num_experts=num_exp,
                 top_k=top_k,
+                mode="prefill" if rsms == 0 else "verify",
             ),
         )
         for t, max_ep, num_exp, top_k, rsms in all_shapes
     }
 
+    # Exact-equality T=128, E=96 joins the existing T<=96 decode/verify small-M
+    # representative, while prefill T=128 keeps 1024; the historical Export 2
+    # cold-obligation delta stays exactly two.
+    assert _dp_ep_benchmark_live_tokens(
+        world_size=4, max_local_tokens=128, max_ep_tokens=12288, num_experts=96, top_k=6,
+        mode="verify",
+    ) == 256
+    assert _dp_ep_benchmark_live_tokens(
+        world_size=4, max_local_tokens=128, max_ep_tokens=12288, num_experts=96, top_k=6,
+        mode="prefill",
+    ) == 1024
     # Every Export 2 M128/prefill obligation stays a warm hit except the old
     # proposal32x6 (5120, 32, 3, 2, 1024) which is replaced by (5120, 32, 3, 2, 256).
     new_keys = e3_keys - e2_keys
@@ -405,7 +434,10 @@ def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligation
     [
         (64, 96, 6, 12288, 256),
         (96, 96, 6, 12288, 256),
-        (128, 96, 6, 12288, 1024),
+        # Verify exact equality (E=96) joins the sparse 256 band; prefill is
+        # exercised separately below; E=98 is below the crossover and unchanged.
+        (128, 96, 6, 12288, 256),
+        (128, 98, 6, 12288, 256),
         (80, 32, 3, 5120, 256),
         (320, 32, 3, 5120, 1280),
         (1280, 32, 3, 5120, None),

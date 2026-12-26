@@ -225,13 +225,17 @@ def _make_engram_env(
 @pytest.mark.parametrize(
     ("tokens", "world", "live", "local_full"),
     [
+        (65, 1, 20, False),
+        (65, 4, 20, True),
+        (96, 1, 41, False),
+        (128, 4, 40, True),
         (192, 4, 41, True),
         (512, 4, 127, True),
         (256, 1, 73, False),
         (512, 1, 130, False),
     ],
 )
-def test_engram_projection_enables_live_tokens_gating_above_128_tokens(
+def test_engram_projection_enables_live_tokens_gating_above_64_tokens(
     monkeypatch, tokens, world, live, local_full
 ):
     eng, src, metadata, init_kwargs, call_live, _ = _make_engram_env(
@@ -243,7 +247,13 @@ def test_engram_projection_enables_live_tokens_gating_above_128_tokens(
         inject_dead_nan=True,
     )
     assert init_kwargs[0]["live_tokens_gating"] is True
-    assert init_kwargs[0]["benchmark_live_tokens"] == max(128, (tokens * 2) // 3)
+    expected_benchmark = (
+        min(tokens, max(1, (tokens * 2) // 3))
+        if tokens <= 128
+        else max(128, (tokens * 2) // 3)
+    )
+    assert init_kwargs[0]["benchmark_live_tokens"] == expected_benchmark
+    assert init_kwargs[0]["benchmark_live_tokens"] <= tokens
     assert eng.projection_live_tokens_gating is True
 
     out = eng(src, metadata)
@@ -259,9 +269,9 @@ def test_engram_projection_enables_live_tokens_gating_above_128_tokens(
 @pytest.mark.parametrize(
     ("tokens", "world", "live", "local_full", "use_all_gather"),
     [
-        # Single-M-tile shapes (<= 128) skip gemm_live compilation.
-        (128, 1, 40, False, False),
-        (128, 4, 40, True, False),
+        # Single 64-row M-tile shapes (<= 64) skip gemm_live compilation.
+        (64, 1, 40, False, False),
+        (64, 4, 40, True, False),
         # Sharded all-reduce path must keep all rows of self.partial initialized.
         (256, 4, 64, False, False),
         # Sharded all-gather path avoids unused gemm_live compiles for overlapped callers.

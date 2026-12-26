@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -192,6 +193,102 @@ class DeepSeek41InExportAuditTests(unittest.TestCase):
             "split_speculative_drafts": 1,
         }
         return config, memory
+
+    def test_local_repository_path_discovery_fails_closed_on_non_directory(self):
+        ea = self.mods.export_audit
+        mini_text = {"num_hidden_layers": 2, "n_routed_experts": 4}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            regular = root / "checkpoint-file"
+            regular.write_text("not a checkpoint directory", encoding="utf-8")
+            fifo = root / "checkpoint-fifo"
+            os.mkfifo(fifo)
+            dangling = root / "checkpoint-dangling"
+            dangling.symlink_to(root / "missing-checkpoint")
+            missing = root / "missing-checkpoint"
+            for label, path in (
+                ("regular file", regular),
+                ("FIFO", fifo),
+                ("dangling symlink", dangling),
+            ):
+                with self.subTest(label=label):
+                    source = SimpleNamespace(repository=str(path))
+                    with self.assertRaises(ValueError):
+                        ea._inspect_checkpoint_csf_source(
+                            source,
+                            num_shadow_experts=4,
+                            layer_shadow_experts=(4, 2),
+                            text=mini_text,
+                        )
+                    result = ea.audit_checkpoint_csf_consistency(
+                        source,
+                        w13_caps=(48, 32),
+                        w2_caps=(32, 16),
+                        quantization="mxfp4",
+                        num_shadow_experts=4,
+                        layer_shadow_experts=(4, 2),
+                        text=mini_text,
+                    )
+                    self.assertTrue(result.checked)
+                    self.assertFalse(result.ok)
+                    self.assertTrue(any("checkpoint CSF inspection failed" in issue for issue in result.issues))
+
+            absent = SimpleNamespace(repository=str(missing))
+            self.assertIsNone(
+                ea._inspect_checkpoint_csf_source(
+                    absent,
+                    num_shadow_experts=4,
+                    layer_shadow_experts=(4, 2),
+                    text=mini_text,
+                )
+            )
+            absent_result = ea.audit_checkpoint_csf_consistency(
+                absent,
+                w13_caps=(48, 32),
+                w2_caps=(32, 16),
+                quantization="mxfp4",
+                num_shadow_experts=4,
+                layer_shadow_experts=(4, 2),
+                text=mini_text,
+            )
+            self.assertFalse(absent_result.checked)
+            self.assertTrue(absent_result.ok)
+
+            flat = root / "flat-checkpoint"
+            flat.mkdir()
+            _write_mini_csf_safetensors(
+                flat,
+                num_layers=2,
+                num_experts=4,
+                w13_exc_per_layer=[35, 19],
+                w2_exc_per_layer=[17, 12],
+                suffix=".mxfp4_csf_exceptions",
+            )
+            directory_result = ea.audit_checkpoint_csf_consistency(
+                SimpleNamespace(repository=str(flat)),
+                w13_caps=(48, 32),
+                w2_caps=(32, 16),
+                quantization="mxfp4",
+                num_shadow_experts=4,
+                layer_shadow_experts=(4, 2),
+                text=mini_text,
+            )
+            self.assertTrue(directory_result.checked)
+            self.assertTrue(directory_result.ok, directory_result.issues)
+
+            linked = root / "linked-checkpoint"
+            linked.symlink_to(flat, target_is_directory=True)
+            linked_result = ea.audit_checkpoint_csf_consistency(
+                SimpleNamespace(repository=str(linked)),
+                w13_caps=(48, 32),
+                w2_caps=(32, 16),
+                quantization="mxfp4",
+                num_shadow_experts=4,
+                layer_shadow_experts=(4, 2),
+                text=mini_text,
+            )
+            self.assertTrue(linked_result.checked)
+            self.assertTrue(linked_result.ok, linked_result.issues)
 
     def test_bootstrap_and_recipe_wire_in_export_checks_with_cleanup(self) -> None:
         bootstrap_tree = ast.parse(
@@ -550,59 +647,74 @@ class DeepSeek41InExportAuditTests(unittest.TestCase):
             _load_shadow_modules,
         )
 
-        csf_mod, cfg_mod, acct_mod = _load_shadow_modules()
-        recipe, Checkpoint, ParameterContext, Scope = _load_recipe_module(csf_mod, cfg_mod, acct_mod)
-        # Mirror real ignition.parameters.RecipeParameters.manifest_parameters for non-DP-EP fields.
-        base_cls = recipe.DeepSeek41Parameters.__mro__[1]
-
-        def _stub_base_manifest(self, context):
-            entries = [
-                (name, Scope.COMBINE, getattr(self, name))
-                for name in (
-                    "mla_compute_mode",
-                    "prefill_dma_codec",
-                    "speculative_schedule",
-                    "split_speculative_drafts",
-                    "sa_extension_depth",
-                    "packed_grammar_mask",
-                    "proposal_probabilities_dtype",
-                    "row_shard_prefill",
-                    "row_shard_attention",
-                    "packed_prefill",
-                    "wide_packed_prefill",
-                    "interleaved_kv_pages",
-                    "full_4k_packed_prefill",
-                    "prefill_w4a4_mx",
-                    "prefill_w4a4_mx_p1_only",
-                    "draft_w4a4_mx",
-                )
-                if hasattr(self, name)
-            ]
-            enc = getattr(getattr(self, "expert_scale_compression", None), "encoding", None)
-            if enc is not None:
-                entries.append(("expert_scale_compression", Scope.TARGET_WEIGHT, enc))
-            nda = getattr(self, "native_dense_activations", None)
-            if nda is not None:
-                entries.append(("native_dense_activations", Scope.DEPLOYMENT, bool(getattr(nda, "enabled", False))))
-            so = getattr(self, "stream_overlap", None)
-            if so is not None:
-                entries.append(("stream_overlap", Scope.DEPLOYMENT, bool(getattr(so, "enabled", True))))
-            sidecar = getattr(self, "steering_sidecar", None)
-            if sidecar is not None:
-                entries.append(("steering_sidecar", Scope.COMBINE, sidecar))
-            offload = getattr(self, "tiered_moe_offload", None)
-            if offload is not None:
-                entries.append(("tiered_moe_offload", Scope.DEPLOYMENT, bool(getattr(offload, "enabled", False))))
-                entries.append(("offload_predictor", Scope.DEPLOYMENT, getattr(offload, "predictor_mode", "auto")))
-                if getattr(offload, "predictor_weights", None) is not None:
-                    entries.append(("offload_predictor_weights", Scope.DEPLOYMENT, offload.predictor_weights))
-            return entries
-
-        base_cls.manifest_parameters = _stub_base_manifest
-        budgets_k4 = self.mods.presets.preset_layer_budgets("k4")
-        w13 = [48 if b > 0 else 0 for b in budgets_k4]
-        w2 = [32 if b > 0 else 0 for b in budgets_k4]
+        saved_sys_modules = {
+            key: value
+            for key, value in sys.modules.items()
+            if key == "ignition"
+            or key.startswith("ignition.")
+            or key == "hyperflare_recipes"
+            or key.startswith("hyperflare_recipes.")
+        }
+        recipe = None
         try:
+            csf_mod, cfg_mod, acct_mod = _load_shadow_modules()
+            recipe, Checkpoint, ParameterContext, Scope = _load_recipe_module(csf_mod, cfg_mod, acct_mod)
+            # Mirror real ignition.parameters.RecipeParameters.manifest_parameters for non-DP-EP fields.
+            base_cls = recipe.DeepSeek41Parameters.__mro__[1]
+
+            def _stub_base_manifest(self, context):
+                entries = [
+                    (
+                        name,
+                        Scope.DEPLOYMENT
+                        if name in ("row_shard_prefill", "row_shard_attention")
+                        else Scope.COMBINE,
+                        getattr(self, name),
+                    )
+                    for name in (
+                        "mla_compute_mode",
+                        "prefill_dma_codec",
+                        "speculative_schedule",
+                        "split_speculative_drafts",
+                        "sa_extension_depth",
+                        "packed_grammar_mask",
+                        "proposal_probabilities_dtype",
+                        "row_shard_prefill",
+                        "row_shard_attention",
+                        "packed_prefill",
+                        "wide_packed_prefill",
+                        "interleaved_kv_pages",
+                        "full_4k_packed_prefill",
+                        "prefill_w4a4_mx",
+                        "prefill_w4a4_mx_p1_only",
+                        "draft_w4a4_mx",
+                    )
+                    if hasattr(self, name)
+                ]
+                enc = getattr(getattr(self, "expert_scale_compression", None), "encoding", None)
+                if enc is not None:
+                    entries.append(("expert_scale_compression", Scope.TARGET_WEIGHT, enc))
+                nda = getattr(self, "native_dense_activations", None)
+                if nda is not None:
+                    entries.append(("native_dense_activations", Scope.DEPLOYMENT, bool(getattr(nda, "enabled", False))))
+                so = getattr(self, "stream_overlap", None)
+                if so is not None:
+                    entries.append(("stream_overlap", Scope.DEPLOYMENT, bool(getattr(so, "enabled", True))))
+                sidecar = getattr(self, "steering_sidecar", None)
+                if sidecar is not None:
+                    entries.append(("steering_sidecar", Scope.COMBINE, sidecar))
+                offload = getattr(self, "tiered_moe_offload", None)
+                if offload is not None:
+                    entries.append(("tiered_moe_offload", Scope.DEPLOYMENT, bool(getattr(offload, "enabled", False))))
+                    entries.append(("offload_predictor", Scope.DEPLOYMENT, getattr(offload, "predictor_mode", "auto")))
+                    if getattr(offload, "predictor_weights", None) is not None:
+                        entries.append(("offload_predictor_weights", Scope.DEPLOYMENT, offload.predictor_weights))
+                return entries
+
+            base_cls.manifest_parameters = _stub_base_manifest
+            budgets_k4 = self.mods.presets.preset_layer_budgets("k4")
+            w13 = [48 if b > 0 else 0 for b in budgets_k4]
+            w2 = [32 if b > 0 else 0 for b in budgets_k4]
             recipe._EP_SHADOW_CSF_RUNTIME_CAPACITIES.clear()
             ckpt = Checkpoint(
                 alias="deepseek-v4.1-flash",
@@ -884,7 +996,17 @@ class DeepSeek41InExportAuditTests(unittest.TestCase):
                         else:
                             sys.modules[k] = prev
         finally:
-            recipe._EP_SHADOW_CSF_RUNTIME_CAPACITIES.clear()
+            if recipe is not None:
+                recipe._EP_SHADOW_CSF_RUNTIME_CAPACITIES.clear()
+            for key in list(sys.modules):
+                if (
+                    key == "ignition"
+                    or key.startswith("ignition.")
+                    or key == "hyperflare_recipes"
+                    or key.startswith("hyperflare_recipes.")
+                ):
+                    sys.modules.pop(key, None)
+            sys.modules.update(saved_sys_modules)
 
     def test_cp_admission_limits_and_paired_tbo_cp_terminal_keys(self) -> None:
         ea = self.mods.export_audit
@@ -977,6 +1099,104 @@ class DeepSeek41InExportAuditTests(unittest.TestCase):
                 any(missing_key in msg for msg in issues_paired),
                 f"expected missing {missing_key} in {issues_paired}",
             )
+
+    def test_ember_cp_admission_mirror_bounds_ordering_and_cross_checks(self) -> None:
+        ea = self.mods.export_audit
+        Scope = SimpleNamespace(DEPLOYMENT="deployment", COMBINE="combine", TARGET_WEIGHT="target_weight")
+        self.assertEqual(ea.MAX_EP_CP_PREFILL_TOKENS, 16384)
+        self.assertEqual(ea.MAX_CP_SHARDED_KV_DECODE_BATCH, 64)
+
+        def admission_issues(manifest: dict[str, object], *, world_size: int = 4) -> list[str]:
+            issues: list[str] = []
+            ea._check_ember_cp_admission_rules(manifest, world_size=world_size, issues=issues)
+            return issues
+
+        valid_cp = {
+            "dp_ep_cp_prefill": True,
+            "dp_ep_cp_group_sizes": [2, 4],
+            "ep_cp_prefill_max_tokens": 16384,
+        }
+        valid_sharded = {
+            "dp_ep_cp_sharded_kv_decode": True,
+            "dp_ep_narrow_max_fleet_concurrency": 32,
+            "dp_ep_cp_sharded_kv_group_size": 4,
+            "dp_ep_cp_sharded_kv_capacities": [1, 2, 4],
+        }
+        self.assertEqual(admission_issues(valid_cp), [])
+        self.assertEqual(admission_issues(valid_sharded), [])
+        self.assertEqual(admission_issues(valid_cp | valid_sharded), [])
+        self.assertEqual(
+            admission_issues({
+                "dp_ep_cp_sharded_kv_decode": True,
+                "dp_ep_narrow_max_fleet_concurrency": 8,
+                "dp_ep_cp_sharded_kv_group_size": 4,
+                "dp_ep_cp_sharded_kv_capacities": [5],
+            }),
+            [],
+        )
+
+        too_large = admission_issues(dict(valid_cp, ep_cp_prefill_max_tokens=32768))
+        self.assertTrue(any("1..=16384" in msg for msg in too_large), too_large)
+        for groups in ([4, 2], [2, 2]):
+            ordered = admission_issues(dict(valid_cp, dp_ep_cp_group_sizes=groups))
+            self.assertTrue(
+                any("strictly ascending without duplicates" in msg for msg in ordered),
+                ordered,
+            )
+        for caps in ([1, 2, 2], [4, 1]):
+            canonical = admission_issues(dict(valid_sharded, dp_ep_cp_sharded_kv_capacities=caps))
+            self.assertTrue(
+                any("sorted without duplicates" in msg for msg in canonical),
+                canonical,
+            )
+        over_cap = admission_issues(dict(valid_sharded, dp_ep_cp_sharded_kv_capacities=[65]))
+        self.assertTrue(any("exceeds 64" in msg for msg in over_cap), over_cap)
+        no_lanes = admission_issues(
+            {k: v for k, v in valid_sharded.items() if k != "dp_ep_narrow_max_fleet_concurrency"}
+        )
+        self.assertTrue(
+            any("requires positive dp_ep_narrow_max_fleet_concurrency" in msg for msg in no_lanes),
+            no_lanes,
+        )
+        too_many_lanes = admission_issues(dict(valid_sharded, dp_ep_narrow_max_fleet_concurrency=65))
+        self.assertTrue(any("0..=64" in msg for msg in too_many_lanes), too_many_lanes)
+        missing = admission_issues({
+            "dp_ep_cp_sharded_kv_decode": True,
+            "dp_ep_narrow_max_fleet_concurrency": 32,
+        })
+        self.assertTrue(any("requires dp_ep_cp_sharded_kv_group_size" in msg for msg in missing), missing)
+        self.assertTrue(any("requires dp_ep_cp_sharded_kv_capacities" in msg for msg in missing), missing)
+        undeclared_group = admission_issues(
+            dict(valid_cp, dp_ep_cp_group_sizes=[2]) | valid_sharded
+        )
+        self.assertTrue(
+            any("is not declared in dp_ep_cp_group_sizes" in msg for msg in undeclared_group),
+            undeclared_group,
+        )
+
+        params = SimpleNamespace(
+            dp_ep=True,
+            ep_dispatch_codec="mxfp8",
+            ep_combine_codec="mxfp8",
+            ep_expert_layout="interleaved",
+            dp_ep_cp_prefill=True,
+            manifest_parameters=lambda ctx: [
+                ("dp_ep", Scope.DEPLOYMENT, True),
+                ("ep_dispatch_codec", Scope.COMBINE, "mxfp8"),
+                ("ep_combine_codec", Scope.COMBINE, "mxfp8"),
+                ("ep_expert_layout", Scope.TARGET_WEIGHT, "interleaved"),
+                ("dp_ep_cp_prefill", Scope.DEPLOYMENT, True),
+                ("dp_ep_cp_zigzag", Scope.DEPLOYMENT, True),
+                ("dp_ep_cp_group_sizes", Scope.DEPLOYMENT, [2, 4]),
+                ("ep_cp_prefill_max_tokens", Scope.DEPLOYMENT, 32768),
+            ],
+        )
+        plan = SimpleNamespace(parameters=params, checkpoint=None, world_size=4, parameter_context=None)
+        issues = ea.audit_prepared_export_manifest(plan, SimpleNamespace(memory_report={}))
+        self.assertTrue(
+            any("ep_cp_prefill_max_tokens (32768) must be an integer in 1..=16384" in msg for msg in issues),
+            issues,
+        )
 
     def test_checkpoint_csf_strict_header_hardening_layouts_and_length_mismatch(self) -> None:
         ea = self.mods.export_audit
@@ -1412,6 +1632,183 @@ class DeepSeek41InExportAuditTests(unittest.TestCase):
             any("missing memory_report for CSF shadow export" in msg for msg in issues_no_report),
             issues_no_report,
         )
+
+    def test_manifest_parameter_scopes_fail_closed(self) -> None:
+        ea = self.mods.export_audit
+        Scope = SimpleNamespace(
+            DEPLOYMENT="deployment",
+            COMBINE="combine",
+            TARGET_WEIGHT="target_weight",
+            DRAFT_WEIGHT="draft_weight",
+        )
+        for raw, expected in (
+            ("combine", "combine"),
+            ("COMBINE", "combine"),
+            ("PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT", "target_weight"),
+            ("ParameterScope.DRAFT_WEIGHT", "draft_weight"),
+            (1, "deployment"),
+            (4, "draft_weight"),
+            (SimpleNamespace(value=2), "combine"),
+        ):
+            self.assertEqual(ea._normalize_manifest_scope(raw), expected)
+        for invalid in ("none", "bogus", "", 0, 5, True, False, None):
+            self.assertIsNone(ea._normalize_manifest_scope(invalid))
+
+        clean_entries = [
+            ("dp_ep", Scope.DEPLOYMENT, True),
+            ("ep_dispatch_codec", Scope.COMBINE, "mxfp8"),
+            ("ep_combine_codec", Scope.COMBINE, "bf16"),
+            ("ep_expert_layout", Scope.TARGET_WEIGHT, "interleaved"),
+            ("ep_max_local_tokens", Scope.DEPLOYMENT, 1024),
+            ("row_shard_prefill", Scope.DEPLOYMENT, True),
+            ("expert_scale_compression", Scope.TARGET_WEIGHT, "csf"),
+            ("ep_shadow_experts", Scope.TARGET_WEIGHT, 4),
+            ("ep_shadow_selection", Scope.TARGET_WEIGHT, "router_correction_bias"),
+            ("ep_shadow_csf_w13_record_capacity", Scope.TARGET_WEIGHT, [48] * 40),
+            ("ep_shadow_csf_w2_record_capacity", Scope.TARGET_WEIGHT, [32] * 40),
+            ("ep_shadow_csf_quantization", Scope.TARGET_WEIGHT, "mxfp4"),
+        ]
+
+        def audit(entries):
+            params = SimpleNamespace(
+                dp_ep=True,
+                ep_dispatch_codec="mxfp8",
+                ep_combine_codec="bf16",
+                ep_expert_layout="interleaved",
+                effective_ep_max_local_tokens=lambda world_size: 1024,
+                row_shard_prefill=True,
+                ep_shadow_experts=4,
+                ep_shadow_profile=None,
+                ep_shadow_layer_experts=None,
+                expert_scale_compression=SimpleNamespace(encoding="csf"),
+                manifest_parameters=lambda ctx: entries,
+            )
+            report = {
+                "ranks": [{
+                    "ep_shadow_experts": 4,
+                    "ep_shadow_csf_w13_record_capacity": [48] * 40,
+                    "ep_shadow_csf_w2_record_capacity": [32] * 40,
+                    "ep_shadow_csf_quantization": "mxfp4",
+                }]
+            }
+            return ea.audit_prepared_export_manifest(
+                SimpleNamespace(parameters=params, checkpoint=None, world_size=4, parameter_context=None),
+                SimpleNamespace(memory_report=report),
+            )
+
+        self.assertEqual(audit(clean_entries), ())
+        clean_with_extension = [*clean_entries, ("custom_extension", "deployment", "x")]
+        self.assertFalse(any("scope" in msg for msg in audit(clean_with_extension)))
+
+        def with_scope(entries, key, scope):
+            return [
+                (k, scope if k == key else s, v)
+                for k, s, v in entries
+            ]
+
+        for key, scope, expected in (
+            ("ep_dispatch_codec", Scope.DEPLOYMENT, "combine"),
+            ("ep_expert_layout", Scope.COMBINE, "target_weight"),
+            ("row_shard_prefill", Scope.COMBINE, "deployment"),
+            ("expert_scale_compression", Scope.COMBINE, "target_weight"),
+            ("ep_shadow_experts", Scope.DEPLOYMENT, "target_weight"),
+            ("ep_shadow_csf_w13_record_capacity", Scope.COMBINE, "target_weight"),
+        ):
+            issues = audit(with_scope(clean_entries, key, scope))
+            self.assertTrue(
+                any(
+                    f"manifest parameter {key} has scope" in msg
+                    and f"expected {expected!r}" in msg
+                    for msg in issues
+                ),
+                (key, issues),
+            )
+
+        for entries, key in (
+            (with_scope(clean_entries, "ep_dispatch_codec", "bogus"), "ep_dispatch_codec"),
+            (with_scope(clean_entries, "ep_dispatch_codec", None), "ep_dispatch_codec"),
+            ([*clean_entries, ("custom_extension", "bogus", "x")], "custom_extension"),
+            ([*clean_entries, ("custom_extension", None, "x")], "custom_extension"),
+        ):
+            issues = audit(entries)
+            self.assertTrue(
+                any(f"manifest parameter {key} has unrecognized scope" in msg for msg in issues),
+                (key, issues),
+            )
+
+    def test_manifest_ep_ping_pong_true_or_non_boolean_fails_closed(self) -> None:
+        ea = self.mods.export_audit
+        Scope = SimpleNamespace(DEPLOYMENT="deployment", COMBINE="combine", TARGET_WEIGHT="target_weight")
+
+        def audit(ping_pong, *, dp_ep: bool = True):
+            entries = [
+                ("dp_ep", Scope.DEPLOYMENT, dp_ep),
+            ]
+            if dp_ep:
+                entries.extend([
+                    ("ep_dispatch_codec", Scope.COMBINE, "mxfp8"),
+                    ("ep_combine_codec", Scope.COMBINE, "mxfp8"),
+                    ("ep_expert_layout", Scope.TARGET_WEIGHT, "interleaved"),
+                ])
+            if ping_pong is not ...:
+                entries.append(("ep_ping_pong", Scope.DEPLOYMENT, ping_pong))
+            params = SimpleNamespace(
+                dp_ep=dp_ep,
+                ep_dispatch_codec="mxfp8" if dp_ep else None,
+                ep_combine_codec="mxfp8" if dp_ep else None,
+                ep_expert_layout="interleaved" if dp_ep else None,
+                manifest_parameters=lambda ctx: entries,
+            )
+            plan = SimpleNamespace(parameters=params, checkpoint=None, world_size=4, parameter_context=None)
+            return ea.audit_prepared_export_manifest(plan, SimpleNamespace(memory_report={}))
+
+        self.assertEqual(audit(...), ())
+        self.assertEqual(audit(False), ())
+        for value in (True, 1, 0, "false", "true"):
+            with self.subTest(value=value):
+                issues = audit(value)
+                self.assertTrue(
+                    any("ep_ping_pong" in issue and "ping-pong disabled" in issue for issue in issues),
+                    issues,
+                )
+        for value in (False, True):
+            with self.subTest(dp_ep=False, value=value):
+                issues = audit(value, dp_ep=False)
+                self.assertTrue(
+                    any("ep_ping_pong" in issue for issue in issues),
+                    issues,
+                )
+
+    def test_budget_only_profile_requires_bias_selection_expectation(self) -> None:
+        ea = self.mods.export_audit
+        with tempfile.TemporaryDirectory() as tmp:
+            budget_path = Path(tmp) / "budget_only.json"
+            budget_path.write_text(json.dumps({"shadow_experts": [1] * 40}), encoding="utf-8")
+            routing_path = Path(tmp) / "routing.json"
+            routing_path.write_text(
+                json.dumps({"counts": [[1] * 384 for _ in range(40)]}),
+                encoding="utf-8",
+            )
+            for path, expected in (
+                (budget_path, "router_correction_bias"),
+                (routing_path, "profile"),
+            ):
+                params = SimpleNamespace(
+                    dp_ep=True,
+                    ep_dispatch_codec="mxfp8",
+                    ep_combine_codec="bf16",
+                    ep_expert_layout="interleaved",
+                    ep_shadow_experts=2,
+                    ep_shadow_profile=str(path),
+                    ep_shadow_layer_experts=None,
+                    expert_scale_compression=SimpleNamespace(encoding=None),
+                )
+                required, _, _ = ea._collect_manifest_contract_expectations(
+                    params,
+                    world_size=4,
+                    require_csf_capacities=False,
+                )
+                self.assertEqual(required["ep_shadow_selection"], expected)
 
 
 if __name__ == "__main__":

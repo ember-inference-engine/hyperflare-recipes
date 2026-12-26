@@ -51,6 +51,7 @@ from .vocabulary import head_rows
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE, resolve_speculative_method
+from .state_zero import state_zero_ranges, vision_zero_ranges
 from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
@@ -657,7 +658,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         signatures={name: signatures[name] for name in graphs}, max_active=config.max_active, session=session,
         server_config=server_config, memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
-        export_zero_ranges=(*storage_ranges(weights.scale_scratch), *completion.zero_ranges()),
+        export_zero_ranges=(
+            *storage_ranges(weights.scale_scratch),
+            *state_zero_ranges(requests, inputs, admission, commands, frame, sequence),
+            *(
+                ()
+                if vision_inputs is None
+                else vision_zero_ranges(vision_inputs, vision_state)
+            ),
+            *completion.zero_ranges(),
+        ),
         resources=(weights, pool, requests, inputs, admission, commands, completion, forwards, arena, session,
                    compiled, stream, graph_pool, coordinator, runtime, vocabulary_runtime, sampling_runtime, logprob_runtime, speculation, vision_state),
         # Ranks on separate hosts share one runtime across these roles; close it once.

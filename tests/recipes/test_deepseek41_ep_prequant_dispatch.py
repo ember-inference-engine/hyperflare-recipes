@@ -321,8 +321,8 @@ def test_make_fx_lower_storage_dag_orders_prequant_dispatch_shared_and_wait(monk
     assert not _has_path(adj_nb, start_nb, shared_nb)
 
 
-def test_decoder_dp_ep_ffn_multi_strip_padded_tail_falls_back_to_bf16():
-    """Full strips forward zero-copy MXFP8 slices; padded tail strips fall back cleanly to BF16."""
+def test_decoder_dp_ep_ffn_multi_strip_padded_tail_preserves_prequant():
+    """Full strips forward zero-copy MXFP8 slices; padded tail strips preserve and pad prequant."""
     hidden = 512
     tokens = 384
     strip = 256
@@ -373,10 +373,17 @@ def test_decoder_dp_ep_ffn_multi_strip_padded_tail_falls_back_to_bf16():
     assert recorded[0][2] is not None and recorded[0][2].is_contiguous()
     assert torch.equal(recorded[0][1], vals[0:strip])
     assert torch.equal(recorded[0][2], scales[0:strip])
-    # Strip 1 (padded tail 128 < 256 rows): falls back cleanly to BF16 dispatch.
+    # Strip 1 (padded tail 128 < 256 rows): preserves real rows, pads values=0 & scales=127.
+    tail_len = tokens - strip
     assert recorded[1][0] == strip
-    assert recorded[1][1] is None
-    assert recorded[1][2] is None
+    assert recorded[1][1] is not None and recorded[1][1].is_contiguous()
+    assert recorded[1][2] is not None and recorded[1][2].is_contiguous()
+    assert recorded[1][1].shape == (strip, hidden)
+    assert recorded[1][2].shape == (strip, hidden // 32)
+    assert torch.equal(recorded[1][1][:tail_len], vals[strip:tokens])
+    assert torch.equal(recorded[1][1][tail_len:], torch.zeros((strip - tail_len, hidden), dtype=torch.uint8))
+    assert torch.equal(recorded[1][2][:tail_len], scales[strip:tokens])
+    assert torch.equal(recorded[1][2][tail_len:], torch.full((strip - tail_len, hidden // 32), 127, dtype=torch.uint8))
 
 
 def test_decoder_dp_ep_ffn_forwarding_single_strip_and_dual_channel_tbo():
@@ -463,11 +470,15 @@ def test_decoder_dp_ep_ffn_forwarding_single_strip_and_dual_channel_tbo():
     out_odd = layer._run_dp_ep_ffn_tbo(norm[:192], ep_prequant=(x_q[:192], x_sf[:192]))
     assert out_odd.shape == (192, hidden)
     assert len(ch_single.starts) == 2
-    # Strip 0 (full 128 rows) uses prequantized slice; strip 1 (64 rows padded to 128) falls back cleanly.
+    # Strip 0 (full 128 rows) uses prequantized slice; strip 1 (64 rows padded to 128) pads vals=0 & scales=127.
     assert torch.equal(ch_single.starts[0][2], x_q[0:128])
     assert torch.equal(ch_single.starts[0][3], x_sf[0:128])
-    assert ch_single.starts[1][2] is None
-    assert ch_single.starts[1][3] is None
+    assert ch_single.starts[1][2] is not None and ch_single.starts[1][2].shape == (128, hidden)
+    assert ch_single.starts[1][3] is not None and ch_single.starts[1][3].shape == (128, hidden // 32)
+    assert torch.equal(ch_single.starts[1][2][:64], x_q[128:192])
+    assert torch.equal(ch_single.starts[1][2][64:], torch.zeros((64, hidden), dtype=torch.uint8))
+    assert torch.equal(ch_single.starts[1][3][:64], x_sf[128:192])
+    assert torch.equal(ch_single.starts[1][3][64:], torch.full((64, hidden // 32), 127, dtype=torch.uint8))
 
 
 def test_prepared_layer_wires_ep_prequant_for_small_large_and_legacy_runtimes(monkeypatch):

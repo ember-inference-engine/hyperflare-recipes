@@ -78,8 +78,13 @@ def _same_declaration(left: object, right: object) -> bool:
     return type(left) is type(right) and left == right
 
 
-def _unwrap_proto_value(value: object) -> object:
+_MAX_VALUE_DEPTH = 128
+
+
+def _unwrap_proto_value(value: object, depth: int = 0) -> object:
     """Decode one protobuf-JSON ``Value`` wrapper into its plain Python value."""
+    if depth > _MAX_VALUE_DEPTH:
+        raise ValueError(f"shadow parameter value nesting exceeds {_MAX_VALUE_DEPTH} levels")
     if not isinstance(value, Mapping):
         return value
     if len(value) != 1:
@@ -95,7 +100,7 @@ def _unwrap_proto_value(value: object) -> object:
         return None
     if (key in ("list_value", "listValue") and isinstance(inner, Mapping)
             and inner.keys() == {"values"} and _is_vector(inner["values"])):
-        return [_unwrap_proto_value(item) for item in inner["values"]]
+        return [_unwrap_proto_value(item, depth + 1) for item in inner["values"]]
     raise ValueError(f"invalid shadow parameter value for {key!r}")
 
 
@@ -302,6 +307,27 @@ def _unique_fields(pairs):
     return fields
 
 
+def _is_budget_only_profile(profile):
+    """Return True for a decoded profile with only shadow_experts budgets and no routing rows."""
+    if (
+        not isinstance(profile, dict)
+        or "shadow_experts" not in profile
+        or not isinstance(profile["shadow_experts"], (list, dict))
+    ):
+        return False
+    if any(key in profile for key in ("counts", "expert_ids", "layers", "rank_expert_ids")):
+        return False
+    for key in profile:
+        if key == "shadow_experts":
+            continue
+        try:
+            int(key)
+        except (TypeError, ValueError):
+            continue
+        return False
+    return True
+
+
 def _finite_number(token):
     value = float(token)
     if not math.isfinite(value):
@@ -318,8 +344,20 @@ def load_shadow_json(text):
 
 
 def _check_profile(raw, num_layers, cap, preset, budgets, issues, world, layout):
-    """Match the routing rows consumed by weights.load_ep_shadow_profile."""
+    """Match the routing rows or budget-only vector consumed by weights.load_ep_shadow_profile."""
     profile = load_shadow_json(raw.decode("utf-8"))
+    if _is_budget_only_profile(profile):
+        if preset is not None:
+            issues.append("profile shadow_experts cannot be combined with a named preset")
+        vector = _validate_layer_budgets(
+            _profile_layers(profile["shadow_experts"], num_layers),
+            num_layers=num_layers,
+            shadow_experts=cap,
+            issues=issues,
+        )
+        if vector != budgets:
+            issues.append("profile shadow_experts differs from ep_shadow_layer_experts")
+        return
     schemas = ("counts", "layers", "expert_ids", "rank_expert_ids")
     keys = [key for key in schemas if isinstance(profile, dict) and key in profile]
     if len(keys) > 1:
@@ -490,21 +528,33 @@ def audit_shadow_manifest(
     if preset is not None and selection == "router_correction_bias" and profile_sha256 != preset_profile_sha256(preset):
         issues.append("ep_shadow_profile_sha256 does not match the canonical preset")
     if profile_bytes is not None:
-        if selection != "profile" or not shadow_experts:
-            issues.append("external routing evidence requires active profile selection")
-        elif hashlib.sha256(profile_bytes).hexdigest() != profile_sha256:
-            issues.append("routing profile bytes differ from ep_shadow_profile_sha256")
+        if not shadow_experts:
+            issues.append("external profile evidence requires active profile selection")
         else:
-            for key, requested in (("ep_world_size", world_size), ("ep_expert_layout", expert_layout)):
-                if requested is not None and key in metadata and not _same_declaration(metadata[key], requested):
-                    issues.append(f"{key} conflicts with requested profile topology")
-            world = metadata.get("ep_world_size", world_size)
-            layout = metadata.get("ep_expert_layout", expert_layout if expert_layout is not None else "interleaved")
-            if world is not None and (not _is_int(world) or world < 2 or 384 % world):
-                raise ValueError("profile world size must divide 384 and exceed one")
-            if layout not in ("interleaved", "contiguous") or (expert_layout is not None and world is None):
-                raise ValueError("expected profile world size and interleaved or contiguous layout")
-            _check_profile(profile_bytes, num_layers, shadow_experts, preset, layer_budgets, issues, world, layout)
+            profile_payload = load_shadow_json(profile_bytes.decode("utf-8"))
+            budget_only_profile = _is_budget_only_profile(profile_payload)
+            expected_selection = (
+                "router_correction_bias" if budget_only_profile else "profile"
+            )
+            if selection != expected_selection:
+                issues.append(
+                    "budget-only profile requires router_correction_bias selection"
+                    if budget_only_profile
+                    else "external routing evidence requires active profile selection"
+                )
+            if hashlib.sha256(profile_bytes).hexdigest() != profile_sha256:
+                issues.append("routing profile bytes differ from ep_shadow_profile_sha256")
+            else:
+                for key, requested in (("ep_world_size", world_size), ("ep_expert_layout", expert_layout)):
+                    if requested is not None and key in metadata and not _same_declaration(metadata[key], requested):
+                        issues.append(f"{key} conflicts with requested profile topology")
+                world = metadata.get("ep_world_size", world_size)
+                layout = metadata.get("ep_expert_layout", expert_layout if expert_layout is not None else "interleaved")
+                if world is not None and (not _is_int(world) or world < 2 or 384 % world):
+                    raise ValueError("profile world size must divide 384 and exceed one")
+                if layout not in ("interleaved", "contiguous") or (expert_layout is not None and world is None):
+                    raise ValueError("expected profile world size and interleaved or contiguous layout")
+                _check_profile(profile_bytes, num_layers, shadow_experts, preset, layer_budgets, issues, world, layout)
     if shadow_experts is not None and shadow_experts > 0 and profile_sha256 is None:
         if selection == "profile" or "ep_shadow_layer_experts" in metadata or preset is not None:
             issues.append(

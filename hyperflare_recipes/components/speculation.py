@@ -490,7 +490,7 @@ def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
     )
 )
 def _validate_probabilities_blocks(
-    Probs, Limits, BlockValid, BlockMass, BlockScales,
+    Probs, Limits, BlockValid, BlockMass, BlockScales, Valid,
     COLUMNS: tl.constexpr, V: tl.constexpr,
     LIMITED: tl.constexpr, LIMIT_OFFSET: tl.constexpr,
     BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
@@ -507,6 +507,11 @@ def _validate_probabilities_blocks(
     block = tl.program_id(1)
     row = pid0 // COLUMNS
     col = pid0 % COLUMNS
+    if tl.load(Valid + row) == 0:
+        tl.store(BlockValid + pid0 * BLOCKS + block, 1)
+        tl.store(BlockMass + pid0 * BLOCKS + block,
+                 tl.full((), 1.0, tl.float32) if block == 0 else tl.full((), 0.0, tl.float32))
+        return
     if LIMITED:
         limit = tl.load(Limits + row)
         if col >= limit - LIMIT_OFFSET:
@@ -1062,14 +1067,16 @@ def _fused_speculative_commit_kernel(
     OutAcceptedDrafts, OutCommitColumn, OutConsumedBefore, OutGeneratedBefore, OutHistoryBefore,
     OutConsumedAfter, OutHistoryAfter,
     consumed_stride, counter_stride, hist_row_stride,
-    BATCH: tl.constexpr, CAPACITY: tl.constexpr, WIDTH: tl.constexpr,
-    TOKEN_CAPACITY: tl.constexpr, VERIFICATION_WIDTH: tl.constexpr,
-    VOCAB_SIZE: tl.constexpr, EOS_WIDTH: tl.constexpr, DRAFT_CONTEXT_LAG: tl.constexpr,
-    HAS_HISTORY: tl.constexpr, HAS_RNG: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
-    HAS_RECORDS: tl.constexpr, HAS_SURVIVAL: tl.constexpr, STAGE_POOL_STATE: tl.constexpr,
-    BLOCK_B: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_W: tl.constexpr,
-    RUNNING_STATE: tl.constexpr, FINISHED_STATE: tl.constexpr, ERROR_STATE: tl.constexpr,
-    ERR_INVALID_DIST: tl.constexpr, ERR_DUP_SLOT: tl.constexpr, ERR_INVALID_SPEC: tl.constexpr,
+    AccErrorDetail=None,
+    BATCH: tl.constexpr = 1, CAPACITY: tl.constexpr = 1, WIDTH: tl.constexpr = 1,
+    TOKEN_CAPACITY: tl.constexpr = 1, VERIFICATION_WIDTH: tl.constexpr = 1,
+    VOCAB_SIZE: tl.constexpr = 1, EOS_WIDTH: tl.constexpr = 0, DRAFT_CONTEXT_LAG: tl.constexpr = -1,
+    HAS_HISTORY: tl.constexpr = False, HAS_RNG: tl.constexpr = False, HAS_TOKEN_LIMITS: tl.constexpr = False,
+    HAS_RECORDS: tl.constexpr = False, HAS_SURVIVAL: tl.constexpr = False, STAGE_POOL_STATE: tl.constexpr = False,
+    BLOCK_B: tl.constexpr = 1, BLOCK_C: tl.constexpr = 1, BLOCK_W: tl.constexpr = 1,
+    RUNNING_STATE: tl.constexpr = 1, FINISHED_STATE: tl.constexpr = 2, ERROR_STATE: tl.constexpr = 3,
+    ERR_INVALID_DIST: tl.constexpr = 1, ERR_DUP_SLOT: tl.constexpr = 2, ERR_INVALID_SPEC: tl.constexpr = 6,
+    HAS_ERROR_DETAIL: tl.constexpr = False,
 ):
     MAX_TILE_B: tl.constexpr = 256 if BLOCK_W <= 8 else 64
     TILE_B: tl.constexpr = MAX_TILE_B if BLOCK_B > MAX_TILE_B else BLOCK_B
@@ -1257,7 +1264,16 @@ def _fused_speculative_commit_kernel(
         status = tl.where(duplicate | failed, ERROR_STATE, tl.where(finished, FINISHED_STATE, status_before))
         zero_proposal = (proposed == 0) & (accepted == 0)
         spec_valid = tl.where(dist_valid, shape_valid, framing_valid & (shape_valid | zero_proposal))
-        failed_error = tl.where(spec_valid, ERR_INVALID_DIST, ERR_INVALID_SPEC)
+        if HAS_ERROR_DETAIL:
+            err_detail = tl.load(AccErrorDetail + src_row, mask=rm, other=0)
+            dist_error = tl.where(
+                err_detail != 0,
+                (err_detail << 8) | ERR_INVALID_DIST,
+                ERR_INVALID_DIST,
+            )
+        else:
+            dist_error = ERR_INVALID_DIST
+        failed_error = tl.where(spec_valid, dist_error, ERR_INVALID_SPEC)
         error = tl.where(duplicate, ERR_DUP_SLOT, tl.where(failed, failed_error, error_before))
         pending_out = tl.where(emitted > 0, pending, pending_before)
         counter_new = counter_before + emitted
@@ -1524,6 +1540,9 @@ class SpeculativeAcceptance:
     def validate(self, batch, width, device):
         for name, (shape, dtype) in self.storage_layout(batch, width).items():
             _tensor(getattr(self, name), shape, dtype, device, name)
+        error_detail = getattr(self, "error_detail", None)
+        if error_detail is not None:
+            _tensor(error_detail, (batch,), torch.int32, device, "error_detail")
 
 
 @dataclass
@@ -2922,7 +2941,7 @@ class PreparedStochasticVerification:
                 block_valid = torch.empty((cb * cols, blocks), dtype=torch.int32, device=device)
                 block_mass = torch.empty((cb * cols, blocks), dtype=torch.float32, device=device)
                 torch.library.wrap_triton(_validate_probabilities_blocks)[(cb * cols, blocks)](
-                    probabilities, limits_arg, block_valid, block_mass, scales_arg,
+                    probabilities, limits_arg, block_valid, block_mass, scales_arg, valid,
                     COLUMNS=cols, V=vocab, LIMITED=limited, LIMIT_OFFSET=limit_offset,
                     BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                     HAS_BLOCK_SCALES=has_scales,
@@ -3078,7 +3097,7 @@ class PreparedStochasticVerification:
                     block_valid = torch.empty((batch * cols, blocks), dtype=torch.int32, device=probabilities.device)
                     block_mass = torch.empty((batch * cols, blocks), dtype=torch.float32, device=probabilities.device)
                     torch.library.wrap_triton(_validate_probabilities_blocks)[(batch * cols, blocks)](
-                        probabilities, limits_arg, block_valid, block_mass, scales_arg,
+                        probabilities, limits_arg, block_valid, block_mass, scales_arg, valid,
                         COLUMNS=cols, V=vocab, LIMITED=limited, LIMIT_OFFSET=limit_offset,
                         BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                         HAS_BLOCK_SCALES=has_scales,
@@ -3576,6 +3595,7 @@ class PreparedSpeculativeStateCommit:
         live_rows = self.live if live_rows is None else live_rows
         token_limits = self.token_limits if token_limits is None else token_limits
         acceptance = self.acceptance if acceptance is None else acceptance
+        error_detail = getattr(acceptance, "error_detail", None)
         inputs = self.inputs if inputs is None else inputs
         if functional:
             output = {name: torch.empty_strided(shape, stride, dtype=dtype, device=inputs.device)
@@ -3585,6 +3605,7 @@ class PreparedSpeculativeStateCommit:
             out = self
         if (
             self.history is None
+            and error_detail is None
             and inputs.is_cuda
             and inputs.shape[0] <= 64
             and inputs.shape[1] == self.verification_width
@@ -3659,6 +3680,7 @@ class PreparedSpeculativeStateCommit:
             has_limits = token_limits is not None
             has_records = self.records is not None
             has_survival = self.survival is not None
+            has_error_detail = error_detail is not None
             # Under tracing or Inductor compilation, stage strided or aliased pool views through tiny
             # contiguous buffers so functionalization never clones the backing state pool.
             stage_pool = (
@@ -3720,6 +3742,7 @@ class PreparedSpeculativeStateCommit:
                 consumed_stage, history_stage,
                 state.consumed_tokens.stride(0), state.rng_counter.stride(0),
                 self.history.stride(0) if has_history else 0,
+                error_detail.contiguous() if has_error_detail else acceptance.proposed_count.contiguous(),
                 BATCH=batch, CAPACITY=state.capacity, WIDTH=width,
                 TOKEN_CAPACITY=self.token_capacity, VERIFICATION_WIDTH=self.verification_width,
                 VOCAB_SIZE=state.vocab_size, EOS_WIDTH=state.eos_token_ids.shape[1],
@@ -3730,6 +3753,7 @@ class PreparedSpeculativeStateCommit:
                 RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED, ERROR_STATE=ERROR,
                 ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
                 ERR_INVALID_SPEC=INVALID_SPECULATION,
+                HAS_ERROR_DETAIL=has_error_detail,
                 **launch_kwargs,
             )
             if stage_pool:
@@ -3826,8 +3850,17 @@ class PreparedSpeculativeStateCommit:
         speculation_valid = torch.where(
             distribution_valid, shape_valid, framing_valid & (shape_valid | ((proposed == 0) & (accepted == 0)))
         )
+        if error_detail is not None:
+            detail = error_detail[row].to(error_before.dtype)
+            dist_error = torch.where(
+                detail != 0,
+                (detail << 8) | INVALID_DISTRIBUTION,
+                INVALID_DISTRIBUTION,
+            )
+        else:
+            dist_error = INVALID_DISTRIBUTION
         error = torch.where(duplicate, DUPLICATE_SLOT,
-            torch.where(failed, torch.where(speculation_valid, INVALID_DISTRIBUTION, INVALID_SPECULATION), error_before))
+            torch.where(failed, torch.where(speculation_valid, dist_error, INVALID_SPECULATION), error_before))
         generation = state.generation[safe]
         counter = state.rng_counter.view(torch.int64)
         counters = counter[safe] + emitted.view(-1, *([1] * (counter.dim() - 1)))

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Small synthetic-tensor CUDA parity tests for [CLAIM-B4-203]:
+"""Small synthetic-tensor CUDA parity tests for in-place target distribution:
 in-place AirTopPRenormProb + PreparedProbabilityNormalization routing and
 _maxima zero-min-p fast-path bit-exactness (<5 MiB CUDA, 0 host weights).
 """

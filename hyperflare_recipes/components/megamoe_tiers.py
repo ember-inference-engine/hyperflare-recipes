@@ -140,6 +140,11 @@ class MegaMoeHostTier:
         header[:16].view(torch.int64)[7] = self.descriptors.data_ptr()
         self.control = persistent_copy(header.to(device))
 
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Exclude the runtime-written zero-initialized CTA descriptor table from export."""
+        descriptor = self.descriptors
+        return ((descriptor.data_ptr(), descriptor.numel() * descriptor.element_size()),)
+
     def copy_weights(self, weights, *, start=0):
         """Fill host rows during loading from a bounded batch of transformed experts."""
         source = (*weights.gate_up, *weights.down)
@@ -254,6 +259,19 @@ class MegaMoeDynamicHostTier:
         # Omit self.control: it stores 64-bit device/host pointers that export_core must scan.
         for t in (self.live_slot_map, self.slot_owner, self.layer_epoch, self.descriptors):
             record_numeric_tensor(t)
+
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Exclude zero-initialized epoch and CTA descriptor tables from export.
+
+        ``live_slot_map``/``slot_owner`` carry placement and ``-1`` sentinels, and
+        ``control`` stores pointers, so those remain stored in the core image.
+        """
+        epoch = self.layer_epoch
+        descriptor = self.descriptors
+        return (
+            (epoch.data_ptr(), epoch.numel() * epoch.element_size()),
+            (descriptor.data_ptr(), descriptor.numel() * descriptor.element_size()),
+        )
 
     def copy_weights(self, weights, *, start=0):
         """Fill canonical host rows during loading from a bounded batch of transformed experts."""

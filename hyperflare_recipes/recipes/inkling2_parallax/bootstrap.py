@@ -68,6 +68,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from .completion_zero import completion_zero_ranges
 from .contract import prepare as prepare_contract
 from .decoder import VALID_PREFILL_STAGE_MODES, PreparedParallaxDecoder, allocate_parallax_scratch
 from .vision import (
@@ -84,6 +85,7 @@ from .pool import (
     continuation_layout,
     page_specs,
 )
+from .state_zero import state_zero_ranges, vision_zero_ranges
 from .sm103_blocks import Sm103SpeculativePreparation
 from .weights import Inkling2ParallaxConfig, load_inkling2_parallax_weights
 
@@ -1626,7 +1628,15 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         server_config=server_config,
         memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
-        export_zero_ranges=completion.zero_ranges(),
+        export_zero_ranges=(
+            *completion_zero_ranges(completion),
+            *state_zero_ranges(requests, inputs, admission, commands, frame, sequence),
+            *(
+                ()
+                if vision_inputs is None
+                else vision_zero_ranges(vision_inputs, vision_state)
+            ),
+        ),
         persistent_workers=persistent_workers,
         resources=(
             weights, mover, scale_scratch, prefill_stager, shared_moe_cold_stream,
@@ -1635,6 +1645,13 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             vision_state, shared_scratch, proposal_confidence,
         ),
         close_resources=(),
+    )
+    from ignition.preparation.disposable import storage_ranges
+    from .scratch_zero import scratch_zero_tensors
+
+    prepared.export_zero_ranges = (
+        *prepared.export_zero_ranges,
+        *storage_ranges(scratch_zero_tensors(shared_scratch)),
     )
     if proposal_confidence is not None:
         prepared.proposal_confidence = proposal_confidence.host_view

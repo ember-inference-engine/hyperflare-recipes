@@ -200,6 +200,7 @@ class PreExportSuiteTests(unittest.TestCase):
         for change in ({"dp_ep": False}, {"ep_world_size": 2}, {"dp_ep_narrow_lanes": 8},
                        {"cp_prefill": dict(row["cp_prefill"], ep_cp_prefill_max_tokens=8193)},
                        {"cp_prefill": dict(row["cp_prefill"], dp_ep_cp_group_sizes=[3])},
+                       {"cp_prefill": dict(row["cp_prefill"], dp_ep_cp_group_sizes=[2])},
                        {"cp_sharded_kv_decode": dict(row["cp_sharded_kv_decode"], dp_ep_cp_sharded_kv_capacities=[32])},
                        {"cp_sharded_kv_decode": dict(row["cp_sharded_kv_decode"], dp_ep_cp_sharded_kv_group_size=2)},
                        {"dp_world_size": 8, "ep_world_size": 8},
@@ -236,6 +237,7 @@ class PreExportSuiteTests(unittest.TestCase):
             self.assertEqual(provenance["inspection_records_compared"], 0)
             self.assertEqual(provenance["status"], "pass")
         for change in ({"ep_expert_layout": "contiguous"}, {"ep_streaming_bar1": True},
+                       {"ep_ping_pong": True},
                        {"ep_shadow": dict(row["ep_shadow"], ep_shadow_csf_w2_record_capacity=[64] * 40)},
                        {"ep_shadow": {}}, {"ep_hetero_recv_tokens": 512}):
             with self.subTest(change=change):
@@ -422,6 +424,22 @@ class PreExportSuiteTests(unittest.TestCase):
             self.assertEqual(json.loads(run.stdout)["inputs"]["graphs"]["sha256"],
                              hashlib.sha256(path.read_bytes()).hexdigest())
 
+    def test_rank_views_obey_declared_rank_count(self):
+        def gate(data):
+            return suite.build_report(argv_payload=[], graphs=data)["gates"]["served_graphs"]
+        view0 = {"rank": 0, "graphs": ["decode8"]}
+        view1 = {"rank": 1, "graphs": ["decode8"]}
+        self.assertEqual(gate({"ranks": 2, "rank_views": [view0, view1]})["status"], "pass")
+        self.assertEqual(gate({"ranks": 2, "rank_views": [view0]})["status"], "pass")
+        for bad in (
+            {"ranks": 0, "rank_views": [view0]},
+            {"ranks": True, "rank_views": [view0]},
+            {"ranks": "2", "rank_views": [view0]},
+            {"ranks": 1, "rank_views": [view0, view1]},
+            {"ranks": 2, "rank_views": [view0, {"rank": 2, "graphs": ["decode8"]}]},
+        ):
+            self.assertEqual(gate(bad)["status"], "invalid", bad)
+
     def test_predispatch_counts_use_expanded_utf8_replay_not_request(self):
         replay = ["export", "é", "--graph-allow-list=a,b"]
         metadata = {"preparation": {"recipe": "deepseek41", "reproduction_args": replay,
@@ -451,6 +469,50 @@ class PreExportSuiteTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertEqual(json.loads(proc.stdout)["inputs"]["predispatch_receipt"]["sha256"],
                              hashlib.sha256(saved.read_bytes()).hexdigest())
+
+    def test_prepack_report_composes_leak_gate_and_records_input(self) -> None:
+        allocation = {
+            "name": "device-37",
+            "size": 794_296_320,
+            "stored": 794_296_320,
+            "storage": "scratch.attention_logits_overlay.float32",
+            "graph_refs": 0,
+        }
+        leaked = {"allocations": [allocation]}
+        report = suite.build_report(argv_payload=[], prepack_report=leaked)
+        self.assertEqual(report["exit_code"], 1, report)
+        self.assertEqual(report["gates"]["prepack_leak"]["status"], "fail")
+        self.assertTrue(any("device-37" in issue for issue in report["issues"]))
+        self.assertEqual(report["gates"]["prepack_leak"]["audit"]["violations"][0]["allocation"], "device-37")
+
+        clean = {"allocations": [dict(allocation, graph_refs=12)]}
+        report = suite.build_report(argv_payload=[], metadata=_policy_manifest(), prepack_report=clean)
+        self.assertEqual(report["exit_code"], 0, report)
+        self.assertEqual(report["gates"]["prepack_leak"]["status"], "pass")
+        self.assertEqual(report["gates"]["prepack_leak"]["audit"]["allocations_checked"], 1)
+        self.assertEqual(report["gates"]["prepack_leak"]["issues"], [])
+
+        missing_refs = {key: value for key, value in allocation.items() if key != "graph_refs"}
+        for invalid in ({}, {"allocations": []}, {"allocations": [missing_refs], "graph_refs": {}}):
+            report = suite.build_report(argv_payload=[], prepack_report=invalid)
+            self.assertEqual(report["exit_code"], 2, invalid)
+            self.assertEqual(report["gates"]["prepack_leak"]["status"], "invalid")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = root / "argv.json"
+            argv.write_text("[]")
+            prepack = root / "plan.json.gz"
+            prepack.write_bytes(gzip.compress(json.dumps(leaked).encode()))
+            result = subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--argv", argv, "--prepack-report", prepack],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["inputs"]["prepack_report"]["sha256"],
+                             hashlib.sha256(prepack.read_bytes()).hexdigest())
+            self.assertEqual(receipt["gates"]["prepack_leak"]["status"], "fail")
 
     def test_scheduler_descriptors_are_not_rank_file_rows(self):
         def passes(row):
@@ -552,9 +614,50 @@ class PreExportSuiteTests(unittest.TestCase):
             return suite.build_report(argv_payload=[], graphs={"execution": record},
                                       require_mask=True, **options)["ok"]
 
+        def check_optional(record, **options):
+            return suite.build_report(argv_payload=[], graphs={"execution": record},
+                                      **options)["gates"]["served_graphs"]
+
         self.assertTrue(check(execution, vocabulary=129280))
         self.assertFalse(check(execution, vocabulary=129281))
         self.assertFalse(check(dict(execution, graphs=[proposal])))
+        optional = check_optional(execution)
+        self.assertEqual(optional["status"], "pass")
+        self.assertTrue(optional["packed_tool_mask_checked"])
+        self.assertEqual(optional["packed_tool_mask_required"], False)
+        absent_execution = {
+            "graphs": [{"name": "decode8", "kind": "decode", "sampling_mode": "general",
+                        "batch_capacity": 8, "token_capacity": 1, "packed_token_capacity": 0}],
+            "packed_tool_mask": {
+                "state": "absent", "layout_error": None, "geometry_error": None,
+                "split_geometry": {"mixed": False, "max_batch": 0, "geometries": []},
+                "proposal_graphs": 0, "verify_graphs": 0, "drafts": None, "mask": None,
+            },
+        }
+        absent = check_optional(absent_execution)
+        self.assertEqual(absent["status"], "pass")
+        self.assertFalse(absent["packed_tool_mask_checked"])
+        self.assertEqual(
+            suite.build_report(argv_payload=[], graphs={"execution": absent_execution},
+                               require_mask=True)["gates"]["served_graphs"]["status"],
+            "fail",
+        )
+        for changed in (
+            dict(execution, packed_tool_mask=None),
+            dict(execution, packed_tool_mask=row | {"state": "incomplete", "mask": None}),
+            dict(execution, packed_tool_mask=row | {"state": "bogus"}),
+            dict(execution, packed_tool_mask=row | {"proposal_graphs": 2}),
+            dict(execution, packed_tool_mask=row | {"verify_graphs": 0}),
+            dict(execution, packed_tool_mask=row | {
+                "mask": dict(mask, shape=[64, 9, 4040], capacity=64 * 9 * 4040 * 4),
+            }),
+            dict(execution, packed_tool_mask=absent_execution["packed_tool_mask"] | {
+                "layout_error": "stride",
+            }),
+        ):
+            result = check_optional(changed)
+            self.assertEqual(result["status"], "fail", changed)
+            self.assertFalse(result["packed_tool_mask_checked"])
         for change in ({"state": "absent"}, {"state": "incomplete"}, {"layout_error": "stride"},
                        {"geometry_error": False}, {"proposal_graphs": True}, {"verify_graphs": 0},
                        {"mask": dict(mask, dtype="uint32")}, {"mask": dict(mask, capacity=1)},
@@ -770,6 +873,48 @@ class PreExportSuiteTests(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(existing.returncode, 2)
+
+    def test_standalone_prepack_report_cli_exit_codes(self):
+        allocation = {
+            "name": "device-37",
+            "size": 794_296_320,
+            "stored": 794_296_320,
+            "storage": "scratch.attention_logits_overlay.float32",
+            "graph_refs": 12,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean = root / "clean.json"
+            clean.write_text(json.dumps({"allocations": [allocation]}), encoding="utf-8")
+            run_ok = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--prepack-report", str(clean)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run_ok.returncode, 0, run_ok.stdout + run_ok.stderr)
+            report_ok = json.loads(run_ok.stdout)
+            self.assertTrue(report_ok["ok"])
+            self.assertEqual(report_ok["gates"]["prepack_leak"]["status"], "pass")
+
+            leak = root / "leak.json"
+            leak.write_text(json.dumps({"allocations": [dict(allocation, graph_refs=0)]}), encoding="utf-8")
+            run_fail = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--prepack-report", str(leak)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run_fail.returncode, 1, run_fail.stdout + run_fail.stderr)
+            report_fail = json.loads(run_fail.stdout)
+            self.assertFalse(report_fail["ok"])
+            self.assertEqual(report_fail["gates"]["prepack_leak"]["status"], "fail")
+
+            bad = root / "bad.json"
+            bad.write_text(json.dumps({"allocations": []}), encoding="utf-8")
+            run_inv = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--prepack-report", str(bad)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run_inv.returncode, 2, run_inv.stdout + run_inv.stderr)
+            report_inv = json.loads(run_inv.stdout)
+            self.assertEqual(report_inv["gates"]["prepack_leak"]["status"], "invalid")
 
 
 if __name__ == "__main__":

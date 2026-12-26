@@ -47,6 +47,7 @@ class PreparedMLP:
     """
 
     accepts_live_tokens = True
+    supports_split_forward = True
 
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
@@ -131,23 +132,16 @@ class PreparedMLP:
             self.gate_up = self.intermediate = self.output = None
         return self
 
-    def __call__(self, source, *, encoded_bases=None, residual=None, live_tokens=None):
+    def forward_up(self, source, *, encoded_bases=None, live_tokens=None):
+        """Run the gate/up projection and standalone SwiGLU when down is unfused."""
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
-        down_kwargs = {}
-        if live_tokens is not None:
-            if isinstance(self.up_projection, QuantizedProjection):
-                up_kwargs["live_tokens"] = live_tokens
-            if self.fused_swiglu_down is None and isinstance(self.down_projection, QuantizedProjection):
-                down_kwargs["live_tokens"] = live_tokens
+        if live_tokens is not None and isinstance(self.up_projection, QuantizedProjection):
+            up_kwargs["live_tokens"] = live_tokens
         if self.fused_swiglu_down is not None:
-            fused_kwargs = {"residual": residual}
-            if live_tokens is not None:
-                fused_kwargs["live_tokens"] = live_tokens
             if self._functional_layout is not None:
-                gate_up = self.up_projection(source, **up_kwargs)
-                return self.fused_swiglu_down(gate_up, **fused_kwargs)
+                return self.up_projection(source, **up_kwargs)
             self.up_projection(source, **up_kwargs)
-            return self.fused_swiglu_down(self.gate_up, **fused_kwargs)
+            return self.gate_up
         if self._functional_layout is not None:
             _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source, **up_kwargs)
@@ -156,14 +150,29 @@ class PreparedMLP:
             hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
                                       round_silu=self.round_silu, out=intermediate,
                                       plan=self.activation_plan)
-            result = self.down_projection(intermediate, **down_kwargs)
-            return result if residual is None else result + residual
+            return intermediate
         self.up_projection(source, **up_kwargs)
         hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
                                   round_silu=self.round_silu, out=self.intermediate,
                                   plan=self.activation_plan)
-        result = self.down_projection(self.intermediate, **down_kwargs)
+        return self.intermediate
+
+    def forward_down(self, hidden, *, residual=None, live_tokens=None):
+        """Complete the MLP from the intermediate produced by ``forward_up``."""
+        if self.fused_swiglu_down is not None:
+            fused_kwargs = {"residual": residual}
+            if live_tokens is not None:
+                fused_kwargs["live_tokens"] = live_tokens
+            return self.fused_swiglu_down(hidden, **fused_kwargs)
+        down_kwargs = {}
+        if live_tokens is not None and isinstance(self.down_projection, QuantizedProjection):
+            down_kwargs["live_tokens"] = live_tokens
+        result = self.down_projection(hidden, **down_kwargs)
         return result if residual is None else result + residual
+
+    def __call__(self, source, *, encoded_bases=None, residual=None, live_tokens=None):
+        hidden = self.forward_up(source, encoded_bases=encoded_bases, live_tokens=live_tokens)
+        return self.forward_down(hidden, residual=residual, live_tokens=live_tokens)
 
 
 class PreparedUngatedMLP:

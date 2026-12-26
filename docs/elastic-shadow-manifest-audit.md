@@ -35,8 +35,12 @@ vectors. Repeated JSON keys, non-finite numbers and duplicate shadow
 parameter names are invalid. A materialized preset supplies budgets, not
 routing rows. Use `--profile` only for the routing file consumed by the
 weight loader, not a budget-only preset.
-The CLI limits metadata and the original routing file to 128 MiB each.
-Gzip metadata must also fit this limit after decompression.
+The CLI reads metadata and the original routing file through a non-blocking
+regular-file descriptor, checks the five-field file identity before and after
+the read, and re-checks the path identity after close, so FIFO entries and
+files replaced while being read fail closed as invalid input. It limits
+metadata and the original routing file to 128 MiB each. Gzip metadata must
+also fit this limit after decompression.
 
 - `ep_shadow_experts` is the per-layer admission cap in `[0, 64]`. A disabled
   export (`0` or absent) must not carry stale shadow selection, profile,

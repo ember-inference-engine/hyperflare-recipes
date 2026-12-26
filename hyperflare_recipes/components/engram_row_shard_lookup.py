@@ -43,6 +43,24 @@ ENGRAM_WIDTH = ENGRAM_HEADS * ENGRAM_HEAD_DIM  # 6144
 ENGRAM_SCALE_COLS = ENGRAM_HEAD_DIM // 32  # 8
 
 
+def cp_engram_lookup_preseed_shape(
+    *, has_engram: bool, max_cp_tokens: int, direct_row_shard_lookup: bool
+) -> tuple[int, int] | None:
+    """Return the ``cp_ep.engram_lookup`` declaration shape, or None when unused.
+
+    DP-EP CP prefill routes every Engram layer with ``row_shard_indices`` through
+    ``PreparedEngram``. When the installed ``EngramInputs`` satisfies the direct
+    row-sharded lookup gate, that path dequantizes into the local scratch rows
+    and never reads ``cp_ep.engram_lookup``; pre-seeding the full ``(tokens,
+    6144)`` plane would reserve device memory for an unreferenced role. Keep the
+    preseed when the gate does not hold so the fallback lookup still shares one
+    declaration across the ascending CP catalog.
+    """
+    if not has_engram or max_cp_tokens <= 0 or direct_row_shard_lookup:
+        return None
+    return (int(max_cp_tokens), ENGRAM_WIDTH)
+
+
 def row_shard_lookup_heads_per_cta(local_rows: int) -> int:
     """Match ``b12x.sequence.engram._impl._lookup_heads_per_cta``."""
     return 4 if int(local_rows) >= 128 else 1

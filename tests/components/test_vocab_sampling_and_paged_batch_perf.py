@@ -369,17 +369,23 @@ def test_triton_interpreter_end_to_end_paged_batch_and_vocab_sampling():
 
         # 2. Execute _paged_batch_update_status_kernel at capacity=256.
         totals = torch.zeros((1, 512), dtype=torch.float32)
-        totals[0, 3] = 1.0  # bad total
+        totals[0, 3] = 1.0  # local validation failure
+        totals[0, 256 + 3] = 4.0
         totals[0, 256 + 7] = 2.0  # partial participants < world=4
+        totals[0, 9] = 1.0  # both validation failure and partial participation
+        totals[0, 256 + 9] = 2.0
         present = torch.zeros((256,), dtype=torch.bool)
-        present[[3, 7, 11]] = True
+        present[[3, 7, 9, 11]] = True
         status = torch.ones((256,), dtype=torch.int32)
         err = torch.zeros((256,), dtype=torch.int32)
         pb._paged_batch_update_status_kernel[(1,)](
             totals, present, status, err, CAP=256, BLOCK_CAP=256, WORLD_SIZE=4, ERROR_CODE=9,
         )
-        assert int(status[3]) == 9 and int(err[3]) == 32
-        assert int(status[7]) == 9 and int(err[7]) == 32
+        assert int(status[3]) == 9 and int(err[3]) == ((pb.PAGED_BATCH_ERR_VALIDATION << 8) | pb.PAGED_BATCH_ERR_BASE)
+        assert int(status[7]) == 9 and int(err[7]) == ((pb.PAGED_BATCH_ERR_PARTICIPATION << 8) | pb.PAGED_BATCH_ERR_BASE)
+        assert int(status[9]) == 9 and int(err[9]) == (
+            ((pb.PAGED_BATCH_ERR_VALIDATION | pb.PAGED_BATCH_ERR_PARTICIPATION) << 8) | pb.PAGED_BATCH_ERR_BASE
+        )
         assert int(status[11]) == 1 and int(err[11]) == 0
 
         # 2b. Execute _pack_engram_rows_kernel + _pack_engram_tokens_kernel (rows=80, tokens=512).

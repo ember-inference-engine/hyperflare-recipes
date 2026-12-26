@@ -14,7 +14,10 @@ including zero-slot layers whose profile entry is an empty expert list.
 import argparse
 from collections import Counter
 import json
+import math
+import os
 from pathlib import Path
+import stat
 import sys
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -27,35 +30,144 @@ from deepseek41_shadow_layer_budgets import parse_layer_budgets
 LAYERS = 40
 EXPERTS = 384
 TOP_K = 6
+MAX_TRACE_BYTES = 128 << 20
+MAX_TRACE_LINE_BYTES = 1 << 20
+
+
+def _snapshot_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _path_entry_identity(info):
+    return (info.st_mode, *_snapshot_identity(info))
+
+
+def _read_trace_snapshot(path):
+    path = Path(path)
+    lstat_before = os.lstat(path)
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"trace {path} must be a regular file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"trace {path} must be a regular file")
+        if before.st_size > MAX_TRACE_BYTES:
+            raise ValueError(
+                f"trace {path} is too large ({before.st_size} bytes; limit {MAX_TRACE_BYTES})"
+            )
+        chunks = []
+        remaining = before.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    identity = _snapshot_identity(before)
+    if _snapshot_identity(after) != identity or len(raw) != before.st_size:
+        raise ValueError(f"trace {path} changed while reading")
+    try:
+        current = path.stat()
+        lstat_after = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"trace {path} changed while reading: {exc}") from exc
+    if not stat.S_ISREG(current.st_mode):
+        raise ValueError(f"trace {path} must be a regular file")
+    if _snapshot_identity(current) != identity:
+        raise ValueError(f"trace {path} changed while reading")
+    if _path_entry_identity(lstat_after) != _path_entry_identity(lstat_before):
+        raise ValueError(f"trace {path} changed while reading")
+    if stat.S_ISREG(lstat_before.st_mode) and _snapshot_identity(lstat_before) != identity:
+        raise ValueError(f"trace {path} changed while reading")
+    if stat.S_ISLNK(lstat_before.st_mode):
+        try:
+            current_final = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"trace {path} changed while reading: {exc}") from exc
+        if (
+            not stat.S_ISREG(current_final.st_mode)
+            or _snapshot_identity(current_final) != identity
+        ):
+            raise ValueError(f"trace {path} changed while reading")
+    return raw
+
+
+def _parse_route_line(line, line_number):
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"line {line_number}: duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    def parse_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"line {line_number}: non-finite JSON number {token!r}")
+        return value
+
+    def reject_constant(token):
+        raise ValueError(f"line {line_number}: non-finite JSON constant {token!r}")
+
+    try:
+        return json.loads(
+            line,
+            object_pairs_hook=object_pairs,
+            parse_float=parse_float,
+            parse_constant=reject_constant,
+        )
+    except RecursionError as exc:
+        raise ValueError(f"line {line_number}: route JSON nesting is too deep") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"line {line_number}: invalid route JSON: {exc.msg}") from exc
+    except ValueError as exc:
+        if str(exc).startswith(f"line {line_number}:"):
+            raise
+        raise ValueError(f"line {line_number}: invalid route JSON: {exc}") from exc
 
 
 def _read_routes(path, owners, world):
+    raw = _read_trace_snapshot(path)
     frequencies = [Counter() for _ in range(LAYERS)]
     groups = [[Counter() for _ in range(world)] for _ in range(LAYERS)]
-    with path.open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, 1):
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError(f"line {line_number}: expected a route object")
-            layer, rank, ids = row.get("layer"), row.get("rank"), row.get("expert_ids")
-            count = row.get("count", 1)
-            if not (
-                type(layer) is int and 0 <= layer < LAYERS
-                and type(rank) is int and 0 <= rank < world
-                and type(count) is int and count > 0
-                and isinstance(ids, list) and len(ids) == TOP_K
-                and all(type(e) is int and 0 <= e < EXPERTS for e in ids)
-                and len(set(ids)) == TOP_K
-            ):
-                raise ValueError(f"line {line_number}: invalid layer, rank, count or live top-6 expert_ids")
-            peers = {}
-            for expert in ids:
-                frequencies[layer][expert] += count
-                owner = owners[expert]
-                if owner != rank:
-                    peers[owner] = peers.get(owner, 0) | (1 << expert)
-            for mask in peers.values():
-                groups[layer][rank][mask] += count
+    for line_number, line_bytes in enumerate(raw.splitlines(), 1):
+        if len(line_bytes) > MAX_TRACE_LINE_BYTES:
+            raise ValueError(
+                f"line {line_number}: route line is too large "
+                f"({len(line_bytes)} bytes; limit {MAX_TRACE_LINE_BYTES})"
+            )
+        try:
+            line = line_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"line {line_number}: route line is not valid UTF-8: {exc}") from exc
+        row = _parse_route_line(line, line_number)
+        if not isinstance(row, dict):
+            raise ValueError(f"line {line_number}: expected a route object")
+        layer, rank, ids = row.get("layer"), row.get("rank"), row.get("expert_ids")
+        count = row.get("count", 1)
+        if not (
+            type(layer) is int and 0 <= layer < LAYERS
+            and type(rank) is int and 0 <= rank < world
+            and type(count) is int and count > 0
+            and isinstance(ids, list) and len(ids) == TOP_K
+            and all(type(e) is int and 0 <= e < EXPERTS for e in ids)
+            and len(set(ids)) == TOP_K
+        ):
+            raise ValueError(f"line {line_number}: invalid layer, rank, count or live top-6 expert_ids")
+        peers = {}
+        for expert in ids:
+            frequencies[layer][expert] += count
+            owner = owners[expert]
+            if owner != rank:
+                peers[owner] = peers.get(owner, 0) | (1 << expert)
+        for mask in peers.values():
+            groups[layer][rank][mask] += count
     for layer, counts in enumerate(frequencies):
         if not counts:
             raise ValueError(f"missing samples for layer {layer}")

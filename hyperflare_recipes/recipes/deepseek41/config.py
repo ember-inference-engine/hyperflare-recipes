@@ -5,7 +5,11 @@
 """Checkpoint geometry and source ownership for DeepSeek V4.1 Flash."""
 
 import heapq
+import hashlib
 import json
+import math
+import os
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -34,6 +38,7 @@ DRAFT_DEFAULT_TOP_K = 3
 # uniform-K exports, and up to 16 per layer for elastic per-layer shadow budgets.
 MAX_EP_SHADOW_EXPERTS = 64
 MAX_ELASTIC_EP_SHADOW_EXPERTS = 16
+MAX_EP_SHADOW_PROFILE_BYTES = 128 << 20
 
 
 @dataclass(frozen=True)
@@ -592,6 +597,12 @@ _MAX_SPLIT_VERIFY_RUNGS_PER_BATCH = 12
 #: Tiny spans (``B=1`` 6 -> 16 and ``B=2`` 12 -> 32) remain HBM bandwidth-bound.
 _SA_INTERMEDIATE_RUNG_MIN_DELTA = 32
 
+#: Rows per active lane in Ember's default packed-graph demand election.
+_SA_DEMAND_ROWS_PER_LANE = 8
+
+#: Packed-decode frontier batch buckets that receive an exact demand-aligned SA rung.
+_SA_DEMAND_RUNG_BATCHES = (8, 16, 32, 64, 128)
+
 
 def sa_extended_split_packed_shapes(
     split_shapes: tuple[tuple[int, int], ...],
@@ -605,15 +616,22 @@ def sa_extended_split_packed_shapes(
     Bandwidth-bound low batches gain an extended ``packed_tokens`` rung so point-mass SA tail
     drafts up to ``verify_width = split_draft_tokens + 1 + sa_extension_depth`` can execute within
     target capacity, while high batches remain capped at ``max_token_capacity``. When the jump from
-    a batch's highest base split rung to ``desired`` exceeds ``2x`` and spans at least
-    ``_SA_INTERMEDIATE_RUNG_MIN_DELTA`` tokens (for example ``B=32: 192 -> 512`` or
-    ``B=64: 384 -> 1024``), insert one tile-aligned geometric midpoint via
+    a batch's highest base split rung to ``desired`` reaches or exceeds ``2x`` and spans at least
+    ``_SA_INTERMEDIATE_RUNG_MIN_DELTA`` tokens (for example ``B=32: 192 -> 512``,
+    ``B=64: 384 -> 1024``, or an exact-2x ``B=128: 512 -> 1024``), insert one tile-aligned
+    geometric midpoint via
     ``_narrow_aligned_midpoint`` (staying within ``_MAX_SPLIT_VERIFY_RUNGS_PER_BATCH`` rungs per
     batch) so partial-cohort SA overflow does not jump across a ``2.67x`` padding cliff.
+
+    Also retains an exact full-split-wave endpoint
+    ``batch * (split_draft_tokens + 1)`` for every batch when the batch has rung
+    headroom, so a split verify wave with every request at the split draft depth
+    does not round up to the wider SA-extension rung.
     """
     if sa_extension_depth <= 0 or not split_shapes:
         return tuple(split_shapes)
     verify_width = split_draft_tokens + 1 + sa_extension_depth
+    split_width = split_draft_tokens + 1
     token_cap = max(max_token_capacity, verify_width)
     out = set(split_shapes)
     existing_tokens = {packed for _, packed in split_shapes}
@@ -625,8 +643,17 @@ def sa_extended_split_packed_shapes(
         desired = min(batch * verify_width, token_cap)
         if desired <= cur_max:
             continue
+        split_endpoint = batch * split_width
+        has_split_bridge = (
+            cur_max < split_endpoint < desired
+            and split_endpoint <= token_cap
+            and split_endpoint < cur_max * 2
+            and desired < split_endpoint * 2
+            and len(packeds) + 2 <= _MAX_SPLIT_VERIFY_RUNGS_PER_BATCH
+        )
         if (
-            desired > cur_max * 2
+            not has_split_bridge
+            and desired >= cur_max * 2
             and desired - cur_max >= _SA_INTERMEDIATE_RUNG_MIN_DELTA
             and len(packeds) + 2 <= _MAX_SPLIT_VERIFY_RUNGS_PER_BATCH
         ):
@@ -636,6 +663,53 @@ def sa_extended_split_packed_shapes(
                 existing_tokens.add(mid)
         out.add((batch, desired))
         existing_tokens.add(desired)
+    for batch in sorted({b for b, _ in out}):
+        cap = batch * split_width
+        if cap < batch + 1 or cap > token_cap:
+            continue
+        current = {packed for b, packed in out if b == batch}
+        if cap not in current and len(current) < _MAX_SPLIT_VERIFY_RUNGS_PER_BATCH:
+            out.add((batch, cap))
+            existing_tokens.add(cap)
+    return tuple(sorted(out))
+
+
+def sa_demand_aligned_split_packed_shapes(
+    split_shapes: tuple[tuple[int, int], ...],
+    *,
+    split_draft_tokens: int,
+    sa_extension_depth: int,
+    max_token_capacity: int,
+) -> tuple[tuple[int, int], ...]:
+    """Add exact eight-rows-per-lane demand rungs to an SA-extended split verify ladder.
+
+    Ember's default packed-graph election prices an active batch at eight target rows
+    per lane. The SA ladder's tile-aligned geometric midpoints can skip those exact
+    points (for example ``B=32: 192 -> 320`` skips ``256`` and ``B=128: 768 -> 1536``
+    skips ``1024``), so a wave whose packed demand is exactly ``batch * 8`` verifies in
+    a 22--50% wider graph. Insert the missing demand point for the packed-decode frontier
+    batches when it lies inside the existing per-batch span and the 12-rung lockstep
+    split-verifier ceiling has room. The existing ladder is preserved as a subset and the
+    top of each batch is never raised, so decode token envelopes are unchanged.
+    """
+    if sa_extension_depth <= 0 or not split_shapes:
+        return tuple(split_shapes)
+    verify_width = split_draft_tokens + 1 + sa_extension_depth
+    token_cap = max(max_token_capacity, verify_width)
+    rungs_by_batch: dict[int, set[int]] = {}
+    for batch, packed in split_shapes:
+        rungs_by_batch.setdefault(batch, set()).add(packed)
+    out = set(split_shapes)
+    for batch in _SA_DEMAND_RUNG_BATCHES:
+        rungs = rungs_by_batch.get(batch)
+        if not rungs:
+            continue
+        desired = min(batch * _SA_DEMAND_ROWS_PER_LANE, batch * verify_width, token_cap)
+        if desired <= batch or desired > max(rungs):
+            continue
+        if desired in rungs or len(rungs) >= _MAX_SPLIT_VERIFY_RUNGS_PER_BATCH:
+            continue
+        out.add((batch, desired))
     return tuple(sorted(out))
 
 
@@ -746,6 +820,12 @@ def narrow_catalog_sizing(
         if token_capacity is not None:
             narrow_sa_cap = min(narrow_sa_cap, max(int(token_capacity), verify_width))
         narrow_split_shapes = sa_extended_split_packed_shapes(
+            narrow_split_shapes,
+            split_draft_tokens=resolved_split_drafts,
+            sa_extension_depth=sa_ext_d,
+            max_token_capacity=narrow_sa_cap,
+        )
+        narrow_split_shapes = sa_demand_aligned_split_packed_shapes(
             narrow_split_shapes,
             split_draft_tokens=resolved_split_drafts,
             sa_extension_depth=sa_ext_d,
@@ -1045,24 +1125,302 @@ def _parse_ep_shadow_layer_budgets(
     return tuple(budgets)
 
 
+def _unique_ep_shadow_profile_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
+def _reject_ep_shadow_profile_constant(token):
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _finite_ep_shadow_profile_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {token}")
+    return value
+
+
+def _shadow_profile_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _shadow_profile_path_identity(info):
+    return (info.st_mode, *_shadow_profile_identity(info))
+
+
+def _read_ep_shadow_profile_snapshot(profile_path: Path) -> bytes:
+    try:
+        lstat_before = os.lstat(profile_path)
+    except OSError as exc:
+        raise ValueError(f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}") from exc
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} must be a regular file")
+    try:
+        fd = os.open(profile_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise ValueError(f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"--ep-shadow-profile file at {profile_path} must be a regular file")
+        if before.st_size > MAX_EP_SHADOW_PROFILE_BYTES:
+            raise ValueError(f"--ep-shadow-profile file at {profile_path} exceeds 128 MiB")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw_bytes = stream.read(before.st_size + 1)
+        after = os.fstat(fd)
+    except OSError as exc:
+        raise ValueError(f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw_bytes) != before.st_size or _shadow_profile_identity(before) != _shadow_profile_identity(after):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    try:
+        stat_after = os.stat(profile_path)
+        lstat_after = os.lstat(profile_path)
+    except OSError as exc:
+        raise ValueError(
+            f"--ep-shadow-profile file at {profile_path} changed while reading: {exc}"
+        ) from exc
+    if not stat.S_ISREG(stat_after.st_mode) or _shadow_profile_identity(stat_after) != _shadow_profile_identity(before):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    if _shadow_profile_path_identity(lstat_after) != _shadow_profile_path_identity(lstat_before):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    if stat.S_ISREG(lstat_before.st_mode) and _shadow_profile_identity(lstat_before) != _shadow_profile_identity(before):
+        raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    if stat.S_ISLNK(lstat_before.st_mode):
+        try:
+            stat_final = os.stat(profile_path)
+        except OSError as exc:
+            raise ValueError(
+                f"--ep-shadow-profile file at {profile_path} changed while reading: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISREG(stat_final.st_mode)
+            or _shadow_profile_identity(stat_final) != _shadow_profile_identity(before)
+        ):
+            raise ValueError(f"--ep-shadow-profile file at {profile_path} changed while reading")
+    return raw_bytes
+
+
+def parse_ep_shadow_layer_budgets_bytes(
+    raw_bytes: bytes,
+    *,
+    num_layers: int,
+    max_shadow_experts: int,
+    path: str | Path,
+) -> tuple[int, ...] | None:
+    """Parse and validate optional per-layer shadow budgets from verified snapshot bytes."""
+    profile_path = Path(path).expanduser()
+    try:
+        payload = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_unique_ep_shadow_profile_fields,
+            parse_constant=_reject_ep_shadow_profile_constant,
+            parse_float=_finite_ep_shadow_profile_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(
+            f"invalid --ep-shadow-profile JSON at {profile_path}: nested too deeply"
+        ) from exc
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid --ep-shadow-profile JSON at {profile_path}: {exc}") from exc
+    return _parse_ep_shadow_layer_budgets(
+        payload,
+        num_layers=num_layers,
+        max_shadow_experts=max_shadow_experts,
+        path=profile_path,
+    )
+
+
+
+_EP_SHADOW_ROUTING_KEYS = ("counts", "expert_ids", "layers", "rank_expert_ids")
+
+
+def ep_shadow_profile_is_budget_only_payload(payload: object) -> bool:
+    """Return True for a JSON payload that declares only per-layer shadow slot budgets.
+
+    A budget-only profile has a top-level ``shadow_experts`` vector and no routing
+    schema or numeric layer keys. It selects routing by the checkpoint router
+    correction bias while the declared vector supplies each layer's slot budget.
+    """
+    if (
+        not isinstance(payload, dict)
+        or "shadow_experts" not in payload
+        or not isinstance(payload["shadow_experts"], (list, dict))
+    ):
+        return False
+    if any(key in payload for key in _EP_SHADOW_ROUTING_KEYS):
+        return False
+    for key in payload:
+        if key == "shadow_experts":
+            continue
+        try:
+            int(key)
+        except (TypeError, ValueError):
+            continue
+        return False
+    return True
+
+
+def ep_shadow_profile_is_budget_only_profile(path: str | Path) -> bool:
+    """Return whether a profile file is a decodable budget-only shadow profile."""
+    profile_path = Path(path).expanduser()
+    try:
+        raw_bytes = _read_ep_shadow_profile_snapshot(profile_path)
+        payload = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_unique_ep_shadow_profile_fields,
+            parse_constant=_reject_ep_shadow_profile_constant,
+            parse_float=_finite_ep_shadow_profile_float,
+        )
+    except (OSError, RecursionError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    return ep_shadow_profile_is_budget_only_payload(payload)
+
+
+def load_ep_shadow_profile(
+    path: str | Path,
+    *,
+    num_layers: int,
+    total_experts: int,
+) -> tuple[dict[int, tuple[str, tuple[float | int, ...]]], str]:
+    """Load and validate an ``--ep-shadow-profile`` JSON file for per-layer shadow selection.
+
+    Supported top-level routing schemas:
+    - ``{"counts": <list|dict>}``: per-layer length-``total_experts`` non-negative finite routing counts.
+    - ``{"expert_ids": <list|dict>}``: per-layer ordered hot global expert ID lists in ``[0, total_experts)``.
+    - ``{"layers": <list|dict>}`` or bare ``<list|dict>``: shorthand for ``counts``.
+
+    A budget-only schema ``{"shadow_experts": <list|dict>}`` with no routing entries
+    validates its per-layer budgets and returns an empty mapping; the caller then
+    falls back to checkpoint router correction bias for routing selection. Profiles
+    carrying both routing entries and ``shadow_experts`` still validate both.
+
+    Returns ``(per_layer_entries, raw_sha256_hex)`` keyed by integer layer index
+    ``0..num_layers - 1`` (or ``({}, raw_sha256_hex)`` for a budget-only profile).
+    """
+    profile_path = Path(path).expanduser()
+    raw_bytes = _read_ep_shadow_profile_snapshot(profile_path)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        payload = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_unique_ep_shadow_profile_fields,
+            parse_constant=_reject_ep_shadow_profile_constant,
+            parse_float=_finite_ep_shadow_profile_float,
+        )
+    except RecursionError as exc:
+        raise ValueError(
+            f"invalid --ep-shadow-profile JSON at {profile_path}: JSON nested too deeply"
+        ) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid --ep-shadow-profile JSON at {profile_path}: {exc}") from exc
+
+    if ep_shadow_profile_is_budget_only_payload(payload):
+        _parse_ep_shadow_layer_budgets(
+            payload,
+            num_layers=num_layers,
+            max_shadow_experts=None,
+            path=profile_path,
+        )
+        return {}, digest
+
+    mode = "counts"
+    layer_source: object = payload
+    if isinstance(payload, dict):
+        schema_keys = [k for k in ("counts", "expert_ids", "layers") if k in payload]
+        if len(schema_keys) > 1:
+            raise ValueError(
+                f"--ep-shadow-profile at {profile_path} must specify at most one of 'counts', 'expert_ids', or 'layers'"
+            )
+        if len(schema_keys) == 1:
+            key = schema_keys[0]
+            mode = "expert_ids" if key == "expert_ids" else "counts"
+            layer_source = payload[key]
+
+    if isinstance(layer_source, list):
+        if len(layer_source) != num_layers:
+            raise ValueError(
+                f"--ep-shadow-profile layer list length ({len(layer_source)}) != num_layers ({num_layers})"
+            )
+        raw_layers = {idx: item for idx, item in enumerate(layer_source)}
+    elif isinstance(layer_source, dict):
+        raw_layers = {}
+        for raw_key, item in layer_source.items():
+            try:
+                layer_idx = int(raw_key)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"--ep-shadow-profile contains non-integer layer key {raw_key!r}") from exc
+            if layer_idx in raw_layers:
+                raise ValueError(f"--ep-shadow-profile contains duplicate layer key {layer_idx}")
+            raw_layers[layer_idx] = item
+        expected = set(range(num_layers))
+        if set(raw_layers) != expected:
+            missing = sorted(expected - set(raw_layers))
+            extra = sorted(set(raw_layers) - expected)
+            raise ValueError(
+                f"--ep-shadow-profile must cover layers 0..{num_layers - 1} exactly "
+                f"(missing={missing[:8]}, extra={extra[:8]})"
+            )
+    else:
+        raise ValueError(f"--ep-shadow-profile at {profile_path} must map layers via a list or JSON object")
+
+    parsed: dict[int, tuple[str, tuple[float | int, ...]]] = {}
+    for layer_idx in range(num_layers):
+        entry = raw_layers[layer_idx]
+        if not isinstance(entry, list):
+            raise ValueError(f"--ep-shadow-profile layer {layer_idx} must be a list")
+        if mode == "counts":
+            if len(entry) != total_experts:
+                raise ValueError(
+                    f"--ep-shadow-profile layer {layer_idx} counts length ({len(entry)}) != total_experts ({total_experts})"
+                )
+            counts: list[float] = []
+            for val in entry:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+                    raise ValueError(
+                        f"--ep-shadow-profile layer {layer_idx} count {val!r} must be a finite non-negative number"
+                    )
+                counts.append(float(val))
+            parsed[layer_idx] = ("counts", tuple(counts))
+        else:
+            ids: list[int] = []
+            seen: set[int] = set()
+            for val in entry:
+                if isinstance(val, bool) or not isinstance(val, int) or not 0 <= val < total_experts:
+                    raise ValueError(
+                        f"--ep-shadow-profile layer {layer_idx} expert ID {val!r} out of range [0, {total_experts})"
+                    )
+                if val in seen:
+                    raise ValueError(
+                        f"--ep-shadow-profile layer {layer_idx} contains duplicate expert ID {val}"
+                    )
+                seen.add(val)
+                ids.append(val)
+            parsed[layer_idx] = ("expert_ids", tuple(ids))
+    return parsed, digest
+
+
 def read_ep_shadow_layer_budgets(
     path: str | Path,
     *,
     num_layers: int,
     max_shadow_experts: int,
 ) -> tuple[int, ...] | None:
-    """Read and validate optional per-layer shadow budgets; fail closed on missing or invalid JSON."""
+    """Read a 128 MiB regular-file snapshot and validate optional per-layer shadow budgets.
+
+    Duplicate JSON keys, non-finite numbers, invalid UTF-8 and excessive nesting
+    fail closed as ``ValueError`` before any layer-budget coercion.
+    """
     profile_path = Path(path).expanduser()
-    try:
-        raw_bytes = profile_path.read_bytes()
-    except OSError as exc:
-        raise ValueError(f"--ep-shadow-profile file cannot be read at {profile_path}: {exc}") from exc
-    try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid --ep-shadow-profile JSON at {profile_path}: {exc}") from exc
-    return _parse_ep_shadow_layer_budgets(
-        payload,
+    raw_bytes = _read_ep_shadow_profile_snapshot(profile_path)
+    return parse_ep_shadow_layer_budgets_bytes(
+        raw_bytes,
         num_layers=num_layers,
         max_shadow_experts=max_shadow_experts,
         path=profile_path,
@@ -1355,6 +1713,136 @@ def split_speculative_storage_bytes(
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"
 DFLY2_REVISION = "d08e55a6897b1974307ea9771038838de5986e66"
 
+_MAX_CONFIG_JSON_BYTES = 128 << 20
+
+
+def _unique_config_field(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate config JSON field {key}")
+        result[key] = value
+    return result
+
+
+def _reject_config_constant(value):
+    raise ValueError(f"invalid non-finite config JSON constant {value}")
+
+
+def _finite_config_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"invalid non-finite config JSON number {value}")
+    return number
+
+
+def _config_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        getattr(info, "st_ctime_ns", None),
+    )
+
+
+
+def _config_path_identity(info):
+    return (info.st_mode, *_config_identity(info))
+
+
+def _read_config_json(path: Path) -> dict:
+    try:
+        lstat_before = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"failed to read checkpoint config JSON {path.name}: {exc}") from exc
+    if not (stat.S_ISREG(lstat_before.st_mode) or stat.S_ISLNK(lstat_before.st_mode)):
+        raise ValueError(f"checkpoint config JSON is not a regular file: {path.name}")
+    symlink_entry = stat.S_ISLNK(lstat_before.st_mode)
+    if symlink_entry:
+        try:
+            target_before = os.stat(path)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"failed to read checkpoint config JSON {path.name}: {exc}") from exc
+        if not stat.S_ISREG(target_before.st_mode):
+            raise ValueError(f"checkpoint config JSON is not a regular file: {path.name}")
+    else:
+        target_before = lstat_before
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if not symlink_entry:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"failed to read checkpoint config JSON {path.name}: {exc}") from exc
+    try:
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"checkpoint config JSON is not a regular file: {path.name}")
+            if _config_identity(before) != _config_identity(target_before):
+                raise ValueError(f"checkpoint config JSON changed while reading: {path.name}")
+            if before.st_size > _MAX_CONFIG_JSON_BYTES:
+                raise ValueError(f"checkpoint config JSON exceeds 128 MiB: {path.name}")
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                raw = fh.read(before.st_size + 1)
+                after = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"failed to read checkpoint config JSON {path.name}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) != before.st_size or _config_identity(after) != _config_identity(before):
+        raise ValueError(f"checkpoint config JSON changed while reading: {path.name}")
+    try:
+        target_after = os.stat(path)
+        lstat_after = os.lstat(path)
+        if symlink_entry:
+            target_final = os.stat(path)
+    except OSError as exc:
+        raise ValueError(f"checkpoint config JSON changed while reading: {path.name}") from exc
+    if not stat.S_ISREG(target_after.st_mode) or _config_identity(target_after) != _config_identity(before):
+        raise ValueError(f"checkpoint config JSON changed while reading: {path.name}")
+    if symlink_entry:
+        if (
+            not stat.S_ISLNK(lstat_after.st_mode)
+            or _config_path_identity(lstat_after) != _config_path_identity(lstat_before)
+        ):
+            raise ValueError(f"checkpoint config JSON changed while reading: {path.name}")
+        if (
+            not stat.S_ISREG(target_final.st_mode)
+            or _config_identity(target_final) != _config_identity(before)
+        ):
+            raise ValueError(f"checkpoint config JSON changed while reading: {path.name}")
+    elif (
+        not stat.S_ISREG(lstat_after.st_mode)
+        or _config_identity(lstat_after) != _config_identity(before)
+    ):
+        raise ValueError(f"checkpoint config JSON changed while reading: {path.name}")
+    try:
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_config_field,
+            parse_constant=_reject_config_constant,
+            parse_float=_finite_config_float,
+        )
+    except RecursionError:
+        raise ValueError(f"checkpoint config JSON nesting too deep: {path.name}") from None
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid UTF-8 in checkpoint config JSON {path.name}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"checkpoint config JSON must be a JSON object: {path.name}")
+    return payload
+
 
 @dataclass(frozen=True)
 class DFly2Config:
@@ -1376,7 +1864,7 @@ class DFly2Config:
 
     @classmethod
     def load(cls, checkpoint, target_config):
-        raw = json.loads((Path(checkpoint) / "config.json").read_text())
+        raw = _read_config_json(Path(checkpoint) / "config.json")
         if raw.get("architectures") != ["DFlyDeepseekV41DraftModel"] or "dfly_config" not in raw:
             raise ValueError("DeepSeek V4.1 DFly2 checkpoint requires DFlyDeepseekV41DraftModel with dfly_config")
         dfly = raw["dfly_config"]
@@ -1424,7 +1912,7 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot):
-        return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
+        return cls.from_dict(_read_config_json(Path(snapshot) / "config.json"))
 
     @classmethod
     def from_dict(cls, config):

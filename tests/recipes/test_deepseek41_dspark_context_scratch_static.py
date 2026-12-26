@@ -47,10 +47,28 @@ class DSparkContextLayoutTests(unittest.TestCase):
         self.assertEqual(placement.total_elements, 25_165_824)
         self.assertEqual(placement.total_elements * 2, 50_331_648)
         self.assertEqual(50_331_648, 48 * (1 << 20))
+        # Lifetime-packed fallback only needs projected+main (2 * tokens * hidden):
+        # kv/normalized reuse the dead projected suffix and are not extra bytes.
+        unique_elements = self.layout.context_scratch_unique_elements(
+            tokens, hidden, draft_layers,
+        )
+        self.assertEqual(unique_elements, 2 * tokens * hidden)
+        self.assertEqual(unique_elements, 20_971_520)
+        self.assertEqual(unique_elements * 2, 40 * (1 << 20))
+        self.assertEqual(unique_elements * 2, 41_943_040)
+        self.assertEqual(placement.total_elements - unique_elements, 2048 * (1536 + 512))
         # v0.4.0 dp_ep.routed is (16,384, 5,120) BF16 = 160 MiB.
         routed_elements = 16384 * 5120
         self.assertTrue(self.layout.context_scratch_reuses_routed(
-            tokens, hidden, draft_layers, routed_elements,
+            tokens, hidden, draft_layers, unique_elements,
+        ))
+        self.assertFalse(self.layout.context_scratch_reuses_routed(
+            tokens, hidden, draft_layers, unique_elements - 1,
+        ))
+        # A span between the packed unique bytes and the conservative disjoint
+        # layout now reuses the routed slab instead of allocating fallback slabs.
+        self.assertTrue(self.layout.context_scratch_reuses_routed(
+            tokens, hidden, draft_layers, placement.total_elements - 1,
         ))
         self.assertEqual(50_331_648 // 113_920, 441)
 
@@ -69,10 +87,17 @@ class DSparkContextLayoutTests(unittest.TestCase):
             cursor += span.elements
         self.assertEqual(cursor, placement.total_elements)
         self.assertEqual(placement.local_projected.elements, 256 * 1280)
+        unique_elements = self.layout.context_scratch_unique_elements(
+            256, 5120, 3, local_hidden=1280,
+        )
+        self.assertEqual(unique_elements, 2 * 256 * 5120)
         self.assertTrue(self.layout.context_scratch_reuses_routed(
-            256, 5120, 3, placement.total_elements, local_hidden=1280,
+            256, 5120, 3, unique_elements, local_hidden=1280,
         ))
         self.assertFalse(self.layout.context_scratch_reuses_routed(
+            256, 5120, 3, unique_elements - 1, local_hidden=1280,
+        ))
+        self.assertTrue(self.layout.context_scratch_reuses_routed(
             256, 5120, 3, placement.total_elements - 1, local_hidden=1280,
         ))
 
@@ -86,8 +111,12 @@ class DSparkContextLayoutTests(unittest.TestCase):
         for args in ((0, 5120, 3), (128, 0, 3), (128, 5120, 0)):
             with self.assertRaises(ValueError):
                 self.layout.context_scratch_layout(*args)
+            with self.assertRaises(ValueError):
+                self.layout.context_scratch_unique_elements(*args)
         with self.assertRaises(ValueError):
             self.layout.context_scratch_layout(128, 5120, 3, local_hidden=6144)
+        with self.assertRaises(ValueError):
+            self.layout.context_scratch_unique_elements(128, 5120, 3, local_hidden=6144)
 
     def test_source_wiring_uses_shared_layout_and_keeps_fallback(self):
         dspark_tree = ast.parse(DSPARK_PATH.read_text())
@@ -96,13 +125,15 @@ class DSparkContextLayoutTests(unittest.TestCase):
             for node in ast.walk(dspark_tree)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
         }
-        self.assertIn("context_scratch_layout", dspark_calls)
+        self.assertIn("plan_context_scratch", dspark_calls)
         self.assertIn("_routed_context_scratch", dspark_calls)
         self.assertTrue(any(
             isinstance(node, ast.FunctionDef) and node.name == "routed_scratch_elements"
             for node in dspark_tree.body
         ))
         dspark_source = DSPARK_PATH.read_text()
+        self.assertIn("context_plan.unique_elements", dspark_source)
+        self.assertNotIn("layout.total_elements", dspark_source)
         self.assertIn("value.storage_offset()", dspark_source)
         self.assertIn("value.numel()", dspark_source)
         self.assertIn("storage, offset, (elements,)", dspark_source)

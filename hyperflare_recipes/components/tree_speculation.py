@@ -56,8 +56,12 @@ class TreeSpeculationTopology:
         parents: tuple[int, ...] | list[int],
         is_probabilistic: tuple[bool, ...] | list[bool],
     ) -> "TreeSpeculationTopology":
-        p_tup = tuple(int(p) for p in parents)
-        prob_tup = tuple(bool(x) for x in is_probabilistic)
+        p_tup = tuple(parents)
+        prob_tup = tuple(is_probabilistic)
+        if any(type(parent) is not int for parent in p_tup):
+            raise TypeError("tree parents must be exact integers")
+        if any(type(flag) is not bool for flag in prob_tup):
+            raise TypeError("tree is_probabilistic entries must be exact booleans")
         n = len(p_tup)
         if not 1 <= n <= MAX_TREE_NODES:
             raise ValueError(f"tree width must be in [1, {MAX_TREE_NODES}], got {n}")

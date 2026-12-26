@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -52,6 +54,7 @@ def _steering_launch_config(hidden: int) -> tuple[int, int]:
 
 STEERING_PARAMETER = "steering_scale"
 STEERING_BUFFER = "steering_scales"
+_MAX_STEERING_SIDECAR_BYTES = 128 << 20
 
 TEXT_FORWARD_GRAPH_KINDS: frozenset[str] = frozenset((
     "prefill",
@@ -103,6 +106,69 @@ def gather_token_steering_scale(
     return token_scales.unsqueeze(1)
 
 
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _read_steering_sidecar_snapshot(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise ValueError(f"steering sidecar is not a file: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"steering sidecar cannot be read at {path}: {exc}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"steering sidecar is not a file: {path}")
+        if before.st_size > _MAX_STEERING_SIDECAR_BYTES:
+            raise ValueError(
+                f"steering sidecar exceeds {_MAX_STEERING_SIDECAR_BYTES} bytes: {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_STEERING_SIDECAR_BYTES:
+            try:
+                chunk = os.read(
+                    fd, min(1 << 20, _MAX_STEERING_SIDECAR_BYTES + 1 - total)
+                )
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_STEERING_SIDECAR_BYTES:
+                raise ValueError(
+                    f"steering sidecar exceeds {_MAX_STEERING_SIDECAR_BYTES} bytes: {path}"
+                )
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or _stat_identity(before) != _stat_identity(after)
+            or total != before.st_size
+        ):
+            raise ValueError(f"steering sidecar changed while reading: {path}")
+        snapshot_identity = _stat_identity(before)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        current = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"steering sidecar changed while reading: {path}") from exc
+    if not stat.S_ISREG(current.st_mode) or _stat_identity(current) != snapshot_identity:
+        raise ValueError(f"steering sidecar changed while reading: {path}")
+    return raw_bytes
+
+
 def load_sidecar_layers(
     path: str | Path,
     key_re: re.Pattern[str],
@@ -114,9 +180,7 @@ def load_sidecar_layers(
 ) -> tuple[Mapping[int, T], bytes]:
     """Load, hash, structurally validate, and parse per-layer steering sidecar tensors."""
     resolved = Path(path).expanduser().resolve()
-    if not resolved.is_file():
-        raise ValueError(f"steering sidecar is not a file: {resolved}")
-    raw_bytes = resolved.read_bytes()
+    raw_bytes = _read_steering_sidecar_snapshot(resolved)
     digest = hashlib.sha256(raw_bytes).digest()
     tensors = load_safetensors(raw_bytes)
     layer_indices: set[int] = set()
